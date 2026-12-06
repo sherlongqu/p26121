@@ -266,15 +266,29 @@ public enum ReadOnlyDeviceOpener {
     }
 
     private static func openViaPrivilegedHelper(devicePath: String) throws -> SocketBlockDevice {
+        // Validate strict /dev/rdisk... device path format before passing to privileged helper
+        guard devicePath.range(of: "^/dev/r?disk[0-9]+(s[0-9]+)?$", options: .regularExpression) != nil else {
+            throw BlockDeviceError.ioFailure("Rejected invalid device path: \(devicePath)")
+        }
+
         let bundledHelper = try resolveHelperBinary()
-        // Stage helper into /tmp so root can execute it even if the .app resides inside CloudStorage.
-        let stagedHelper = "/tmp/blntfs_ro_helper"
+        // Stage helper & log inside user-private 0700 directory (never world-writable /tmp)
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let privateDir = appSupport.appendingPathComponent("\(SharedConfig.appBundleID)/run", isDirectory: true)
+        try FileManager.default.createDirectory(at: privateDir, withIntermediateDirectories: true, attributes: [
+            .posixPermissions: 0o700
+        ])
+        let stagedHelper = privateDir.appendingPathComponent("blntfs_ro_helper").path
         try? FileManager.default.removeItem(atPath: stagedHelper)
         try FileManager.default.copyItem(atPath: bundledHelper, toPath: stagedHelper)
         chmod(stagedHelper, 0o755)
 
-        let sockPath = "/tmp/blntfs_\(ProcessInfo.processInfo.processIdentifier)_\(UUID().uuidString.prefix(8)).sock"
-        let logPath = "/tmp/blntfs_ro_helper.log"
+        // Use per-user private NSTemporaryDirectory (/var/folders/.../T/, mode 0700) for short socket path (< 104 bytes)
+        let sockPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blntfs_\(ProcessInfo.processInfo.processIdentifier)_\(UUID().uuidString.prefix(8)).sock")
+            .path
+        let logPath = privateDir.appendingPathComponent("helper.log").path
         try? FileManager.default.removeItem(atPath: logPath)
         let uid = getuid()
 

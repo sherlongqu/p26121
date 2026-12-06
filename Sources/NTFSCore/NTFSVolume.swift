@@ -498,7 +498,8 @@ public final class NTFSVolume: @unchecked Sendable {
         length: Int
     ) throws -> Data {
         guard length > 0, offset < attribute.realSize else { return Data() }
-        let clampedLen = min(length, Int(attribute.realSize - offset))
+        let remainingAvail = attribute.realSize - offset
+        let clampedLen = Int(min(UInt64(length), remainingAvail))
 
         if !attribute.isNonResident {
             let data = attribute.residentData ?? Data()

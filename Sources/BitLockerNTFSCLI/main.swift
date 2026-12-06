@@ -352,9 +352,20 @@ func runServeReadOnly(path: String, opts: ParsedOptions) throws {
     }
 
     var running = true
+    let maxReadChunk: UInt64 = 64 * 1024 * 1024
     while running {
         let clientFD = accept(serverFD, nil, nil)
         if clientFD < 0 { break }
+
+        // Enforce peer UID matches the authorized user who spawned the helper
+        if let expectedUID = opts.targetUID {
+            var peerUID: uid_t = 0
+            var peerGID: gid_t = 0
+            if getpeereid(clientFD, &peerUID, &peerGID) != 0 || peerUID != expectedUID {
+                close(clientFD)
+                continue
+            }
+        }
 
         // Handshake: sectorSize (UInt64 LE) + totalSize (UInt64 LE)
         var handshake = Data(capacity: 16)
@@ -374,6 +385,14 @@ func runServeReadOnly(path: String, opts: ParsedOptions) throws {
             if offset == UInt64.max && length == 0 {
                 running = false
                 break
+            }
+
+            guard length <= maxReadChunk else {
+                var errLE = Int64(-1).littleEndian
+                var respHeader = Data()
+                withUnsafeBytes(of: &errLE) { respHeader.append(contentsOf: $0) }
+                _ = writeExact(fd: clientFD, data: respHeader)
+                continue
             }
 
             do {

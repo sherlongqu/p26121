@@ -222,10 +222,12 @@ enum NTFSBinary {
                 for i in 0..<offsetBytes {
                     rawOffset |= Int64(data[data.startIndex + cursor + i]) << (i * 8)
                 }
-                // Sign-extend if MSB is set
-                let signBit = Int64(1) << (offsetBytes * 8 - 1)
-                if (rawOffset & signBit) != 0 {
-                    rawOffset |= ~((Int64(1) << (offsetBytes * 8)) - 1)
+                // Sign-extend if MSB is set (guard shift width < 64)
+                if offsetBytes < 8 {
+                    let signBit = Int64(1) << (offsetBytes * 8 - 1)
+                    if (rawOffset & signBit) != 0 {
+                        rawOffset |= ~((Int64(1) << (offsetBytes * 8)) - 1)
+                    }
                 }
                 cursor += offsetBytes
                 prevLCN += rawOffset

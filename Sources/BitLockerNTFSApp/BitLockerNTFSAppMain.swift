@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Shared
 
 final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -9,6 +10,17 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        let previewDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BitLockerNTFSPreview", isDirectory: true)
+        try? FileManager.default.removeItem(at: previewDir)
+        DistributedNotificationCenter.default().postNotificationName(
+            SharedConfig.lockAllNotification,
+            object: nil,
+            deliverImmediately: true
+        )
     }
 }
 
