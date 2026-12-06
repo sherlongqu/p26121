@@ -200,15 +200,30 @@ func runCat(path: String, opts: ParsedOptions) throws {
     }
 
     let size = try ntfs.fileSize(recordNumber: match.mftRecordNumber)
-    let data = try ntfs.readFile(recordNumber: match.mftRecordNumber, offset: 0, length: Int(size))
 
     if let outPath = opts.outputPath {
-        try data.write(to: URL(fileURLWithPath: outPath))
-        print("Extracted \(data.count) bytes to \(outPath)")
-    } else if let text = String(data: data, encoding: .utf8) {
-        print(text, terminator: "")
+        let outURL = URL(fileURLWithPath: outPath)
+        FileManager.default.createFile(atPath: outURL.path, contents: nil)
+        let outHandle = try FileHandle(forWritingTo: outURL)
+        defer { try? outHandle.close() }
+
+        let chunkSize: UInt64 = 4 * 1024 * 1024
+        var offset: UInt64 = 0
+        while offset < size {
+            let toRead = Int(min(chunkSize, size - offset))
+            let chunk = try ntfs.readFile(recordNumber: match.mftRecordNumber, offset: offset, length: toRead)
+            if chunk.isEmpty { break }
+            try outHandle.write(contentsOf: chunk)
+            offset += UInt64(chunk.count)
+        }
+        print("Extracted \(offset) bytes to \(outPath)")
     } else {
-        FileHandle.standardOutput.write(data)
+        let data = try ntfs.readFile(recordNumber: match.mftRecordNumber, offset: 0, length: Int(size))
+        if let text = String(data: data, encoding: .utf8) {
+            print(text, terminator: "")
+        } else {
+            FileHandle.standardOutput.write(data)
+        }
     }
 }
 

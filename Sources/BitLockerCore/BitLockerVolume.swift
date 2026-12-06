@@ -352,18 +352,28 @@ public final class BitLockerBlockDevice: BlockDeviceProtocol, @unchecked Sendabl
         let alignedStart = firstSector * secSize
         let alignedLength = Int((lastSector - firstSector + 1) * secSize)
 
+        // Batch-read the full encrypted range in one call when sector 0 redirection isn't needed
+        let needsBootRedirect = (alignedStart == 0 && metadata.bootSectorsBackupOffset > 0)
+        let batchEncrypted: Data? = needsBootRedirect
+            ? nil
+            : try underlying.read(at: alignedStart, length: alignedLength)
+
         var decrypted = Data(capacity: alignedLength)
         var pos = 0
         var curOffset = alignedStart
         while pos < alignedLength {
             let physicalOffset: UInt64
-            if curOffset == 0 && metadata.bootSectorsBackupOffset > 0 {
-                // Redirect sector 0 reads to the encrypted backup of the original NTFS boot sector
+            let encSector: Data
+            if let batch = batchEncrypted {
+                physicalOffset = curOffset
+                encSector = batch.subdata(in: pos..<(pos + sectorSize))
+            } else if curOffset == 0 && metadata.bootSectorsBackupOffset > 0 {
                 physicalOffset = metadata.bootSectorsBackupOffset
+                encSector = try underlying.read(at: physicalOffset, length: sectorSize)
             } else {
                 physicalOffset = curOffset
+                encSector = try underlying.read(at: physicalOffset, length: sectorSize)
             }
-            let encSector = try underlying.read(at: physicalOffset, length: sectorSize)
             let plainSector = try BitLockerCrypto.decryptSector(
                 encSector,
                 sectorOffsetBytes: physicalOffset,
