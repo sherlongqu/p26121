@@ -176,6 +176,7 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     public func selectAndOpenDrive(_ drive: DiskDriveItem) {
+        guard !isBusy else { return }
         selectedDriveID = drive.id
         errorBanner = nil
 

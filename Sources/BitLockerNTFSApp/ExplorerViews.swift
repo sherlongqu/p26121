@@ -125,10 +125,6 @@ private struct DriveSidebarView: View {
                     }
                 }
                 .padding(.vertical, 3)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    vm.selectAndOpenDrive(drive)
-                }
             }
             .listStyle(.sidebar)
 
