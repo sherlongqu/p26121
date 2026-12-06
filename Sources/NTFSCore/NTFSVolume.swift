@@ -184,7 +184,12 @@ public final class NTFSVolume: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let record = try Self.readRawMFTRecord(device: device, boot: bootSector, mftRuns: mftDataRuns, recordNumber: recordNumber)
-        guard let dataAttr = record.attributes.first(where: { $0.type == NTFSAttributeType.data.rawValue && $0.name.isEmpty }) else {
+        guard let dataAttr = try Self.resolveMergedDataAttribute(
+            device: device,
+            boot: bootSector,
+            mftRuns: mftDataRuns,
+            baseRecord: record
+        ) else {
             return Data()
         }
         return try Self.readAttributeStatic(
@@ -197,8 +202,16 @@ public final class NTFSVolume: @unchecked Sendable {
     }
 
     public func fileSize(recordNumber: UInt64) throws -> UInt64 {
-        let record = try readMFTRecord(recordNumber)
-        return record.attributes.first(where: { $0.type == NTFSAttributeType.data.rawValue && $0.name.isEmpty })?.realSize ?? 0
+        lock.lock()
+        defer { lock.unlock() }
+        let record = try Self.readRawMFTRecord(device: device, boot: bootSector, mftRuns: mftDataRuns, recordNumber: recordNumber)
+        let dataAttr = try Self.resolveMergedDataAttribute(
+            device: device,
+            boot: bootSector,
+            mftRuns: mftDataRuns,
+            baseRecord: record
+        )
+        return dataAttr?.realSize ?? 0
     }
 
     /// Writes `data` into an existing file's `$DATA` attribute (resident or pre-allocated non-resident runs).
@@ -272,6 +285,97 @@ public final class NTFSVolume: @unchecked Sendable {
     }
 
     // MARK: - Internal Static Helpers
+
+    /// Resolves the unnamed `$DATA` attribute, merging multi-record extents if `$ATTRIBUTE_LIST` (`0x20`) is present.
+    private static func resolveMergedDataAttribute(
+        device: BlockDeviceProtocol,
+        boot: NTFSBootSector,
+        mftRuns: [NTFSDataRun],
+        baseRecord: ParsedMFTRecord
+    ) throws -> NTFSAttribute? {
+        if let direct = baseRecord.attributes.first(where: { $0.type == NTFSAttributeType.data.rawValue && $0.name.isEmpty }),
+           !baseRecord.attributes.contains(where: { $0.type == NTFSAttributeType.attributeList.rawValue }) {
+            return direct
+        }
+
+        guard let attrListAttr = baseRecord.attributes.first(where: { $0.type == NTFSAttributeType.attributeList.rawValue }) else {
+            return baseRecord.attributes.first(where: { $0.type == NTFSAttributeType.data.rawValue && $0.name.isEmpty })
+        }
+
+        let listData: Data
+        if !attrListAttr.isNonResident {
+            listData = attrListAttr.residentData ?? Data()
+        } else {
+            listData = try readAttributeStatic(
+                device: device,
+                boot: boot,
+                attribute: attrListAttr,
+                offset: 0,
+                length: Int(attrListAttr.realSize)
+            )
+        }
+
+        // Parse ATTRIBUTE_LIST_ENTRY items for unnamed $DATA (0x80)
+        struct DataExtentRef {
+            let startingVCN: UInt64
+            let mftRef: UInt64
+        }
+        var refs: [DataExtentRef] = []
+        var cursor = 0
+        while cursor + 26 <= listData.count {
+            let entryType = NTFSBinary.readUInt32LE(listData, at: cursor)
+            let recLen = Int(NTFSBinary.readUInt16LE(listData, at: cursor + 4))
+            let nameLen = listData[cursor + 6]
+            guard recLen >= 26, cursor + recLen <= listData.count else { break }
+
+            if entryType == NTFSAttributeType.data.rawValue && nameLen == 0 {
+                let startVCN = NTFSBinary.readUInt64LE(listData, at: cursor + 8)
+                let mftRef = NTFSBinary.readUInt64LE(listData, at: cursor + 16) & 0x0000_FFFF_FFFF_FFFF
+                refs.append(DataExtentRef(startingVCN: startVCN, mftRef: mftRef))
+            }
+            cursor += recLen
+        }
+
+        if refs.isEmpty {
+            return baseRecord.attributes.first(where: { $0.type == NTFSAttributeType.data.rawValue && $0.name.isEmpty })
+        }
+
+        refs.sort { $0.startingVCN < $1.startingVCN }
+
+        var mergedRuns: [NTFSDataRun] = []
+        var realSize: UInt64 = 0
+        var initSize: UInt64 = 0
+        var seenMFTs = Set<UInt64>()
+
+        for ref in refs {
+            if seenMFTs.contains(ref.mftRef) { continue }
+            seenMFTs.insert(ref.mftRef)
+
+            let childRecord = (ref.mftRef == baseRecord.recordNumber)
+                ? baseRecord
+                : (try readRawMFTRecord(device: device, boot: boot, mftRuns: mftRuns, recordNumber: ref.mftRef))
+
+            for attr in childRecord.attributes where attr.type == NTFSAttributeType.data.rawValue && attr.name.isEmpty {
+                if !attr.isNonResident {
+                    return attr
+                }
+                if attr.realSize > realSize { realSize = attr.realSize }
+                if attr.initializedSize > initSize { initSize = attr.initializedSize }
+                mergedRuns.append(contentsOf: attr.dataRuns)
+            }
+        }
+
+        return NTFSAttribute(
+            type: NTFSAttributeType.data.rawValue,
+            name: "",
+            isNonResident: true,
+            residentData: nil,
+            dataRuns: mergedRuns,
+            realSize: realSize,
+            initializedSize: initSize,
+            residentPayloadOffsetInRecord: nil
+        )
+    }
 
     private static func mftRecordByteOffset(
         boot: NTFSBootSector,
