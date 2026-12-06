@@ -26,6 +26,7 @@ struct ParsedOptions {
     var outputPath: String?
     var inputPath: String?
     var recordNumber: UInt64 = NTFSMFTIndex.rootDir.rawValue
+    var fileMFTNumber: UInt64?
     var offset: UInt64 = 0
     var forceReadOnly: Bool = false
 }
@@ -92,6 +93,12 @@ func parseArgs(_ args: [String]) throws -> ParsedOptions {
                 throw CLIError.invalidArguments("Invalid MFT record number.")
             }
             opts.recordNumber = val
+            idx += 2
+        case "--mft":
+            guard idx + 1 < args.count, let val = UInt64(args[idx + 1]) else {
+                throw CLIError.invalidArguments("Invalid file MFT record number.")
+            }
+            opts.fileMFTNumber = val
             idx += 2
         case "--offset":
             guard idx + 1 < args.count, let val = UInt64(args[idx + 1]) else {
@@ -186,20 +193,28 @@ func runList(path: String, opts: ParsedOptions) throws {
 }
 
 func runCat(path: String, opts: ParsedOptions) throws {
-    guard let targetName = opts.fileName else {
-        throw CLIError.invalidArguments("--file <name> is required for 'cat'.")
+    if opts.fileName == nil && opts.fileMFTNumber == nil {
+        throw CLIError.invalidArguments("--file <name> or --mft <id> is required for 'cat'.")
     }
     let (ntfs, bl) = try openNTFSVolume(path: path, opts: opts, readOnly: true)
     defer { bl?.wipeKeys() }
 
-    let entries = try ntfs.listDirectory(opts.recordNumber)
-    guard let match = entries.first(where: {
-        !$0.isSystemHiddenMetadata && $0.name.caseInsensitiveCompare(targetName) == .orderedSame
-    }) else {
-        throw CLIError.fileNotFound(targetName)
+    let targetMFT: UInt64
+    if let explicitMFT = opts.fileMFTNumber {
+        targetMFT = explicitMFT
+    } else {
+        let targetName = opts.fileName!
+        let entries = try ntfs.listDirectory(opts.recordNumber)
+        guard let match = entries.first(where: {
+            !$0.isSystemHiddenMetadata && $0.name.caseInsensitiveCompare(targetName) == .orderedSame
+        }) else {
+            let available = entries.filter { !$0.isSystemHiddenMetadata }.map(\.name).joined(separator: ", ")
+            throw CLIError.fileNotFound("\(targetName) (available in MFT#\(opts.recordNumber): [\(available)])")
+        }
+        targetMFT = match.mftRecordNumber
     }
 
-    let size = try ntfs.fileSize(recordNumber: match.mftRecordNumber)
+    let size = try ntfs.fileSize(recordNumber: targetMFT)
 
     if let outPath = opts.outputPath {
         let outURL = URL(fileURLWithPath: outPath)
@@ -211,14 +226,14 @@ func runCat(path: String, opts: ParsedOptions) throws {
         var offset: UInt64 = 0
         while offset < size {
             let toRead = Int(min(chunkSize, size - offset))
-            let chunk = try ntfs.readFile(recordNumber: match.mftRecordNumber, offset: offset, length: toRead)
+            let chunk = try ntfs.readFile(recordNumber: targetMFT, offset: offset, length: toRead)
             if chunk.isEmpty { break }
             try outHandle.write(contentsOf: chunk)
             offset += UInt64(chunk.count)
         }
         print("Extracted \(offset) bytes to \(outPath)")
     } else {
-        let data = try ntfs.readFile(recordNumber: match.mftRecordNumber, offset: 0, length: Int(size))
+        let data = try ntfs.readFile(recordNumber: targetMFT, offset: 0, length: Int(size))
         if let text = String(data: data, encoding: .utf8) {
             print(text, terminator: "")
         } else {

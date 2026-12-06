@@ -506,7 +506,9 @@ public final class NTFSVolume: @unchecked Sendable {
 
                 if fnBase + 66 + nameLen * 2 <= cursor + entryLen {
                     let nameData = buffer.subdata(in: (fnBase + 66)..<(fnBase + 66 + nameLen * 2))
-                    if let name = String(data: nameData, encoding: .utf16LittleEndian), !name.isEmpty {
+                    if let rawName = String(data: nameData, encoding: .utf16LittleEndian) {
+                        let name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
+                        if !name.isEmpty {
                         // Prefer Win32/Long name (namespace != 2 DOS 8.3) if duplicate
                         if let existing = map[name] {
                             if existing.namespace == 2 && namespace != 2 {
@@ -530,6 +532,7 @@ public final class NTFSVolume: @unchecked Sendable {
                                 modificationTime: modified,
                                 namespace: namespace
                             )
+                        }
                         }
                     }
                 }
