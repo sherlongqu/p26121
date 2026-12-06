@@ -272,17 +272,25 @@ public enum ReadOnlyDeviceOpener {
         }
 
         let bundledHelper = try resolveHelperBinary()
-        // Stage helper & log inside user-private 0700 directory (never world-writable /tmp)
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let privateDir = appSupport.appendingPathComponent("\(SharedConfig.appBundleID)/run", isDirectory: true)
         try FileManager.default.createDirectory(at: privateDir, withIntermediateDirectories: true, attributes: [
             .posixPermissions: 0o700
         ])
-        let stagedHelper = privateDir.appendingPathComponent("blntfs_ro_helper").path
-        try? FileManager.default.removeItem(atPath: stagedHelper)
-        try FileManager.default.copyItem(atPath: bundledHelper, toPath: stagedHelper)
-        chmod(stagedHelper, 0o755)
+
+        // Use bundled helper directly when installed in /Applications (inherits app Full Disk Access);
+        // only stage into private 0700 dir if running directly from CloudStorage.
+        let executableHelper: String
+        if bundledHelper.contains("/Library/CloudStorage/") {
+            let stagedHelper = privateDir.appendingPathComponent("blntfs_ro_helper").path
+            try? FileManager.default.removeItem(atPath: stagedHelper)
+            try FileManager.default.copyItem(atPath: bundledHelper, toPath: stagedHelper)
+            chmod(stagedHelper, 0o755)
+            executableHelper = stagedHelper
+        } else {
+            executableHelper = bundledHelper
+        }
 
         // Use per-user private NSTemporaryDirectory (/var/folders/.../T/, mode 0700) for short socket path (< 104 bytes)
         let sockPath = FileManager.default.temporaryDirectory
@@ -296,7 +304,7 @@ public enum ReadOnlyDeviceOpener {
             "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
 
-        let shellCmd = "\(shQuote(stagedHelper)) serve-ro \(shQuote(devicePath)) --socket \(shQuote(sockPath)) --uid \(uid) >\(shQuote(logPath)) 2>&1 &"
+        let shellCmd = "\(shQuote(executableHelper)) serve-ro \(shQuote(devicePath)) --socket \(shQuote(sockPath)) --uid \(uid) >\(shQuote(logPath)) 2>&1 &"
         let asEscaped = shellCmd
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -319,7 +327,7 @@ public enum ReadOnlyDeviceOpener {
         // Wait up to 4 seconds for the socket file to be ready
         let deadline = Date().addingTimeInterval(4.0)
         while Date() < deadline {
-            if FileManager.default.fileExists(atPath: sockPath) {
+            if access(sockPath, F_OK) == 0 || FileManager.default.fileExists(atPath: sockPath) {
                 return try SocketBlockDevice(socketPath: sockPath)
             }
             Thread.sleep(forTimeInterval: 0.05)
