@@ -233,7 +233,12 @@ public enum ReadOnlyDeviceOpener {
             return try FileHandleBlockDevice(url: url, readOnly: true)
         } catch {
             let nsErr = error as NSError
-            let isPermError = nsErr.domain == NSCocoaErrorDomain && (nsErr.code == NSFileReadNoPermissionError || nsErr.code == 257)
+            let isPermError = nsErr.domain == NSCocoaErrorDomain && (
+                nsErr.code == NSFileReadNoPermissionError ||
+                nsErr.code == NSFileWriteNoPermissionError ||
+                nsErr.code == 257 ||
+                nsErr.code == 513
+            )
             let isPOSIXPerm = nsErr.domain == NSPOSIXErrorDomain && (nsErr.code == Int(EACCES) || nsErr.code == Int(EPERM))
             guard path.hasPrefix("/dev/") && (isPermError || isPOSIXPerm || nsErr.code == 256) else {
                 throw error
