@@ -26,6 +26,7 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS"
 mkdir -p "${EXT_BUNDLE}/Contents/MacOS"
 
 cp "${BIN_PATH}/BitLockerNTFSApp" "${APP_BUNDLE}/Contents/MacOS/BitLockerNTFSApp"
+cp "${BIN_PATH}/blntfs" "${APP_BUNDLE}/Contents/MacOS/blntfs"
 cp "${ROOT_DIR}/Resources/App-Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 
 cp "${BIN_PATH}/BitLockerNTFSExtension" "${EXT_BUNDLE}/Contents/MacOS/BitLockerNTFSExtension"

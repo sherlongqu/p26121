@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Shared
 import BitLockerCore
 import NTFSCore
@@ -29,6 +30,8 @@ struct ParsedOptions {
     var fileMFTNumber: UInt64?
     var offset: UInt64 = 0
     var forceReadOnly: Bool = false
+    var socketPath: String?
+    var targetUID: uid_t?
 }
 
 func printUsage() {
@@ -109,6 +112,16 @@ func parseArgs(_ args: [String]) throws -> ParsedOptions {
         case "--rdonly", "-r":
             opts.forceReadOnly = true
             idx += 1
+        case "--socket":
+            guard idx + 1 < args.count else { throw CLIError.invalidArguments("Missing value for --socket") }
+            opts.socketPath = args[idx + 1]
+            idx += 2
+        case "--uid":
+            guard idx + 1 < args.count, let val = UInt32(args[idx + 1]) else {
+                throw CLIError.invalidArguments("Invalid UID value.")
+            }
+            opts.targetUID = uid_t(val)
+            idx += 2
         default:
             throw CLIError.invalidArguments("Unknown option: \(arg)")
         }
@@ -262,6 +275,126 @@ func runWrite(path: String, opts: ParsedOptions) throws {
     print("Wrote \(payload.count) bytes to '\(match.name)' at offset \(opts.offset).")
 }
 
+func writeExact(fd: Int32, data: Data) -> Bool {
+    data.withUnsafeBytes { ptr in
+        guard let base = ptr.baseAddress else { return false }
+        var sent = 0
+        while sent < data.count {
+            let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+            if n <= 0 { return false }
+            sent += n
+        }
+        return true
+    }
+}
+
+func readExact(fd: Int32, count: Int) -> Data? {
+    var buf = Data(count: count)
+    let ok = buf.withUnsafeMutableBytes { ptr -> Bool in
+        guard let base = ptr.baseAddress else { return false }
+        var recvd = 0
+        while recvd < count {
+            let n = Darwin.read(fd, base.advanced(by: recvd), count - recvd)
+            if n <= 0 { return false }
+            recvd += n
+        }
+        return true
+    }
+    return ok ? buf : nil
+}
+
+func runServeReadOnly(path: String, opts: ParsedOptions) throws {
+    guard let sockPath = opts.socketPath else {
+        throw CLIError.invalidArguments("--socket <path> is required for 'serve-ro'.")
+    }
+    signal(SIGPIPE, SIG_IGN)
+
+    let dev = try FileHandleBlockDevice(url: URL(fileURLWithPath: path), readOnly: true)
+    unlink(sockPath)
+
+    let serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard serverFD >= 0 else {
+        throw BlockDeviceError.ioFailure("Failed to create Unix socket.")
+    }
+    defer {
+        close(serverFD)
+        unlink(sockPath)
+    }
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard sockPath.utf8.count < maxLen else {
+        throw CLIError.invalidArguments("Socket path too long.")
+    }
+    _ = withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        sockPath.withCString { cstr in
+            strncpy(UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self), cstr, maxLen - 1)
+        }
+    }
+
+    let bindRes = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            bind(serverFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard bindRes == 0 else {
+        throw BlockDeviceError.ioFailure("Failed to bind Unix socket at \(sockPath).")
+    }
+
+    if let targetUID = opts.targetUID {
+        chown(sockPath, targetUID, gid_t(bitPattern: -1))
+    }
+    chmod(sockPath, 0o600)
+
+    guard listen(serverFD, 4) == 0 else {
+        throw BlockDeviceError.ioFailure("Failed to listen on Unix socket.")
+    }
+
+    var running = true
+    while running {
+        let clientFD = accept(serverFD, nil, nil)
+        if clientFD < 0 { break }
+
+        // Handshake: sectorSize (UInt64 LE) + totalSize (UInt64 LE)
+        var handshake = Data(capacity: 16)
+        var secLE = UInt64(dev.sectorSize).littleEndian
+        var totLE = dev.totalSize.littleEndian
+        withUnsafeBytes(of: &secLE) { handshake.append(contentsOf: $0) }
+        withUnsafeBytes(of: &totLE) { handshake.append(contentsOf: $0) }
+        guard writeExact(fd: clientFD, data: handshake) else {
+            close(clientFD)
+            continue
+        }
+
+        while let req = readExact(fd: clientFD, count: 16) {
+            let offset = req.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt64.self).littleEndian }
+            let length = req.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt64.self).littleEndian }
+
+            if offset == UInt64.max && length == 0 {
+                running = false
+                break
+            }
+
+            do {
+                let data = try dev.read(at: offset, length: Int(length))
+                var lenLE = Int64(data.count).littleEndian
+                var respHeader = Data()
+                withUnsafeBytes(of: &lenLE) { respHeader.append(contentsOf: $0) }
+                if !writeExact(fd: clientFD, data: respHeader) || (!data.isEmpty && !writeExact(fd: clientFD, data: data)) {
+                    break
+                }
+            } catch {
+                var errLE = Int64(-1).littleEndian
+                var respHeader = Data()
+                withUnsafeBytes(of: &errLE) { respHeader.append(contentsOf: $0) }
+                _ = writeExact(fd: clientFD, data: respHeader)
+            }
+        }
+        close(clientFD)
+    }
+}
+
 do {
     let opts = try parseArgs(CommandLine.arguments)
     switch opts.command {
@@ -275,6 +408,8 @@ do {
         try runCat(path: opts.targetPath!, opts: opts)
     case "write":
         try runWrite(path: opts.targetPath!, opts: opts)
+    case "serve-ro":
+        try runServeReadOnly(path: opts.targetPath!, opts: opts)
     default:
         throw CLIError.invalidArguments("Unknown command '\(opts.command)'.")
     }

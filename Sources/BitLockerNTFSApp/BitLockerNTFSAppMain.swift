@@ -6,18 +6,22 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
 }
 
 @main
 struct BitLockerNTFSCompanionApp: App {
     @NSApplicationDelegateAdaptor(CompanionAppDelegate.self) var appDelegate
     @StateObject private var appState = CompanionAppState()
+    @StateObject private var explorerVM = ExplorerViewModel()
 
     var body: some Scene {
-        WindowGroup("BitLocker & NTFS Manager") {
-            MenuBarControlView(state: appState)
+        WindowGroup("BitLocker & NTFS Explorer") {
+            ExplorerMainView(vm: explorerVM)
         }
-        .windowResizability(.contentSize)
 
         MenuBarExtra("BitLocker NTFS", systemImage: "externaldrive.fill.badge.checkmark") {
             MenuBarControlView(state: appState)
