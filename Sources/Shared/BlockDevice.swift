@@ -1,0 +1,166 @@
+import Foundation
+
+/// Errors thrown by block device operations.
+public enum BlockDeviceError: Error, LocalizedError, Sendable {
+    case readOutOfBounds(offset: UInt64, length: Int, capacity: UInt64)
+    case writeOutOfBounds(offset: UInt64, length: Int, capacity: UInt64)
+    case readOnlyDevice
+    case unalignedAccess(offset: UInt64, length: Int, sectorSize: Int)
+    case ioFailure(String)
+    case deviceRevoked
+
+    public var errorDescription: String? {
+        switch self {
+        case .readOutOfBounds(let offset, let length, let capacity):
+            return "Read out of bounds: offset=\(offset), length=\(length), capacity=\(capacity)"
+        case .writeOutOfBounds(let offset, let length, let capacity):
+            return "Write out of bounds: offset=\(offset), length=\(length), capacity=\(capacity)"
+        case .readOnlyDevice:
+            return "Attempted to write to a read-only block device."
+        case .unalignedAccess(let offset, let length, let sectorSize):
+            return "Unaligned block I/O: offset=\(offset), length=\(length), sectorSize=\(sectorSize)"
+        case .ioFailure(let reason):
+            return "Block device I/O failure: \(reason)"
+        case .deviceRevoked:
+            return "Block device resource has been revoked."
+        }
+    }
+}
+
+/// Abstract thread-safe block device interface shared across BitLocker, NTFS, FSKit, and tests.
+public protocol BlockDeviceProtocol: Sendable {
+    var sectorSize: Int { get }
+    var totalSize: UInt64 { get }
+    var isReadOnly: Bool { get }
+
+    /// Reads `length` bytes starting at byte `offset`.
+    func read(at offset: UInt64, length: Int) throws -> Data
+
+    /// Writes `data` starting at byte `offset`.
+    func write(_ data: Data, at offset: UInt64) throws
+
+    /// Flushes any buffered writes to the underlying storage.
+    func sync() throws
+}
+
+/// Thread-safe in-memory block device for unit testing and synthetic volume generation.
+public final class MemoryBlockDevice: BlockDeviceProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Data
+    public let sectorSize: Int
+    public var isReadOnly: Bool
+
+    public var totalSize: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return UInt64(storage.count)
+    }
+
+    public init(size: Int, sectorSize: Int = 512, isReadOnly: Bool = false) {
+        self.storage = Data(count: size)
+        self.sectorSize = sectorSize
+        self.isReadOnly = isReadOnly
+    }
+
+    public init(data: Data, sectorSize: Int = 512, isReadOnly: Bool = false) {
+        self.storage = data
+        self.sectorSize = sectorSize
+        self.isReadOnly = isReadOnly
+    }
+
+    public func read(at offset: UInt64, length: Int) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard length >= 0, offset <= UInt64(storage.count),
+              UInt64(length) <= UInt64(storage.count) - offset else {
+            throw BlockDeviceError.readOutOfBounds(
+                offset: offset,
+                length: length,
+                capacity: UInt64(storage.count)
+            )
+        }
+        let start = Int(offset)
+        return storage.subdata(in: start..<(start + length))
+    }
+
+    public func write(_ data: Data, at offset: UInt64) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isReadOnly else {
+            throw BlockDeviceError.readOnlyDevice
+        }
+        guard offset <= UInt64(storage.count),
+              UInt64(data.count) <= UInt64(storage.count) - offset else {
+            throw BlockDeviceError.writeOutOfBounds(
+                offset: offset,
+                length: data.count,
+                capacity: UInt64(storage.count)
+            )
+        }
+        let start = Int(offset)
+        storage.replaceSubrange(start..<(start + data.count), with: data)
+    }
+
+    public func sync() throws {
+        // In-memory storage is always synchronized.
+    }
+
+    public func snapshot() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
+/// File-backed block device (supports raw disk images for local CLI / testing).
+public final class FileHandleBlockDevice: BlockDeviceProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private let handle: FileHandle
+    public let sectorSize: Int
+    public let totalSize: UInt64
+    public let isReadOnly: Bool
+
+    public init(url: URL, sectorSize: Int = 512, readOnly: Bool = false) throws {
+        let handle = readOnly
+            ? try FileHandle(forReadingFrom: url)
+            : try FileHandle(forUpdating: url)
+        self.handle = handle
+        self.sectorSize = sectorSize
+        self.isReadOnly = readOnly
+        let end = try handle.seekToEnd()
+        self.totalSize = end
+    }
+
+    deinit {
+        try? handle.close()
+    }
+
+    public func read(at offset: UInt64, length: Int) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard length >= 0, offset <= totalSize, UInt64(length) <= totalSize - offset else {
+            throw BlockDeviceError.readOutOfBounds(offset: offset, length: length, capacity: totalSize)
+        }
+        try handle.seek(toOffset: offset)
+        return try handle.read(upToCount: length) ?? Data()
+    }
+
+    public func write(_ data: Data, at offset: UInt64) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isReadOnly else {
+            throw BlockDeviceError.readOnlyDevice
+        }
+        guard offset <= totalSize, UInt64(data.count) <= totalSize - offset else {
+            throw BlockDeviceError.writeOutOfBounds(offset: offset, length: data.count, capacity: totalSize)
+        }
+        try handle.seek(toOffset: offset)
+        try handle.write(contentsOf: data)
+    }
+
+    public func sync() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try handle.synchronize()
+    }
+}

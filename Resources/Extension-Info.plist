@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>BitLockerNTFSExtension</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.bitlockerntfs.app.fskit-extension</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>BitLockerNTFSExtension</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.4</string>
+    <key>EXAppExtensionAttributes</key>
+    <dict>
+        <key>EXExtensionPointIdentifier</key>
+        <string>com.apple.fskit.fsmodule</string>
+        <key>FSShortName</key>
+        <string>bitlocker_ntfs</string>
+        <key>FSName</key>
+        <string>BitLocker &amp; NTFS</string>
+        <key>FSSupportsBlockResources</key>
+        <true/>
+        <key>FSIsNetworkFileSystem</key>
+        <false/>
+        <key>FSMediaTypes</key>
+        <dict>
+            <key>NTFS</key>
+            <dict>
+                <key>FSMediaProperties</key>
+                <dict>
+                    <key>Content Mask</key>
+                    <string>Microsoft Basic Data</string>
+                </dict>
+            </dict>
+            <key>BitLocker</key>
+            <dict>
+                <key>FSMediaProperties</key>
+                <dict>
+                    <key>Content Mask</key>
+                    <string>Microsoft Basic Data</string>
+                </dict>
+            </dict>
+        </dict>
+    </dict>
+</dict>
+</plist>

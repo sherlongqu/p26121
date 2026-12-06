@@ -1,0 +1,15 @@
+# SwiftPM & Xcode build artifacts
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Packaged distribution bundles
+dist/
+
+# macOS system files
+.DS_Store
+*.log
