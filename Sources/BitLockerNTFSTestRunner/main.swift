@@ -500,6 +500,34 @@ let tests: [(String, () throws -> Void)] = [
 
         let postWriteSector0 = try encryptedDisk.read(at: 0, length: 512)
         try check(BitLockerParser.isBitLockerBootSector(postWriteSector0), "-FVE-FS- header preserved after write")
+    }),
+    ("testLocalEncryptedVaultAnd48HourExpiration", {
+        final class Clock: @unchecked Sendable {
+            var now: Date = Date(timeIntervalSince1970: 1_700_000_000)
+        }
+        let clock = Clock()
+        let tempVault = FileManager.default.temporaryDirectory
+            .appendingPathComponent("test_vault_\(UUID().uuidString).enc")
+        defer { try? FileManager.default.removeItem(at: tempVault) }
+
+        let store = KeychainStore(vaultURL: tempVault, nowProvider: { clock.now })
+        let guid = UUID().uuidString
+        let secret = "SuperSecretBitLockerPwd!"
+        try store.saveCredential(StoredUnlockCredential(kind: .userPassword, secret: secret), forVolumeGUID: guid)
+
+        let rawEncrypted = try Data(contentsOf: tempVault)
+        try check(rawEncrypted.range(of: Data(secret.utf8)) == nil, "Vault on disk must be encrypted")
+
+        // Still valid at 47h 59m
+        clock.now = clock.now.addingTimeInterval(47 * 3600 + 59 * 60)
+        let loaded = store.loadCredential(forVolumeGUID: guid)
+        try checkEqual(loaded?.secret, secret, "Credential valid before 48h")
+
+        // Expired and wiped at 48h 1s
+        clock.now = Date(timeIntervalSince1970: 1_700_000_000 + 48 * 3600 + 1)
+        let expired = store.loadCredential(forVolumeGUID: guid)
+        try check(expired == nil, "Credential must expire after 48 hours")
+        try check(!FileManager.default.fileExists(atPath: tempVault.path), "Vault file must be deleted when empty/expired")
     })
 ]
 

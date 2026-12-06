@@ -238,7 +238,7 @@ public struct UnlockSheetView: View {
                     .textFieldStyle(.roundedBorder)
             }
 
-            Toggle("Remember password in macOS Keychain", isOn: $state.unlockRememberInKeychain)
+            Toggle("Save encrypted password locally (48h TTL)", isOn: $state.unlockRememberInKeychain)
                 .font(.caption)
             Toggle("Mount in Read-Only mode", isOn: $state.unlockMountReadOnly)
                 .font(.caption)

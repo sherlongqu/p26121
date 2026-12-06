@@ -18,7 +18,10 @@ let package = Package(
     targets: [
         .target(
             name: "Shared",
-            dependencies: []
+            dependencies: [],
+            linkerSettings: [
+                .linkedFramework("IOKit")
+            ]
         ),
         .target(
             name: "BitLockerCore",

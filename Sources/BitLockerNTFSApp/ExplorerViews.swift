@@ -558,7 +558,7 @@ private struct ExplorerUnlockSheet: View {
                     }
             }
 
-            Toggle("Save password in macOS Keychain for auto-unlock", isOn: $vm.unlockRememberKey)
+            Toggle("Save encrypted password locally (auto-clears after 48h)", isOn: $vm.unlockRememberKey)
                 .font(.caption)
 
             if let err = vm.unlockErrorText {

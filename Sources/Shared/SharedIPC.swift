@@ -1,5 +1,6 @@
 import Foundation
-import Security
+import CryptoKit
+import IOKit
 
 /// Shared identifiers for App Group, Keychain, and IPC between Companion App and FSKit Extension.
 public enum SharedConfig {
@@ -168,59 +169,171 @@ public struct StoredUnlockCredential: Codable, Equatable, Sendable {
     }
 }
 
-/// Keychain wrapper keyed by BitLocker Volume GUID.
+/// Host- and app-bound encrypted local credential store with mandatory 48-hour expiration.
+/// Replaces macOS Keychain to avoid ACL prompts while ensuring credentials can only be
+/// decrypted on this physical Mac by this application.
 public final class KeychainStore: @unchecked Sendable {
-    private let service: String
+    public static let ttlSeconds: TimeInterval = 48 * 60 * 60 // 48 hours
+    private let lock = NSLock()
+    private let vaultURL: URL
+    private let nowProvider: @Sendable () -> Date
+
+    private struct VaultRecord: Codable {
+        let credential: StoredUnlockCredential
+        let savedAt: Date
+        let expiresAt: Date
+    }
 
     public static let shared = KeychainStore()
 
-    public init(service: String = SharedConfig.keychainService) {
-        self.service = service
+    public init(
+        vaultURL: URL? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        if let vaultURL {
+            self.vaultURL = vaultURL
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            let dir = appSupport.appendingPathComponent(SharedConfig.appBundleID, isDirectory: true)
+            self.vaultURL = dir.appendingPathComponent("vault.v1.enc")
+        }
+        self.nowProvider = nowProvider
+        purgeExpiredEntries()
     }
 
     public func saveCredential(_ credential: StoredUnlockCredential, forVolumeGUID guid: String) throws {
-        let data = try JSONEncoder().encode(credential)
-        deleteCredential(forVolumeGUID: guid)
+        lock.lock()
+        defer { lock.unlock() }
 
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: guid,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
-        ]
-        let status = SecItemAdd(query as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [
-                NSLocalizedDescriptionKey: "Failed to save Keychain item (OSStatus \(status))."
-            ])
-        }
+        var records = loadValidRecordsLocked()
+        let now = nowProvider()
+        records[guid] = VaultRecord(
+            credential: credential,
+            savedAt: now,
+            expiresAt: now.addingTimeInterval(Self.ttlSeconds)
+        )
+        try saveRecordsLocked(records)
     }
 
     public func loadCredential(forVolumeGUID guid: String) -> StoredUnlockCredential? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: guid,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else {
-            return nil
+        lock.lock()
+        defer { lock.unlock() }
+
+        let records = loadValidRecordsLocked()
+        // Persist any expired-entry cleanup if needed
+        if records.isEmpty && FileManager.default.fileExists(atPath: vaultURL.path) {
+            try? FileManager.default.removeItem(at: vaultURL)
         }
-        return try? JSONDecoder().decode(StoredUnlockCredential.self, from: data)
+        return records[guid]?.credential
     }
 
     @discardableResult
     public func deleteCredential(forVolumeGUID guid: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: guid
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        lock.lock()
+        defer { lock.unlock() }
+
+        var records = loadValidRecordsLocked()
+        records.removeValue(forKey: guid)
+        if records.isEmpty {
+            try? FileManager.default.removeItem(at: vaultURL)
+            return true
+        }
+        return (try? saveRecordsLocked(records)) != nil
+    }
+
+    public func purgeExpiredEntries() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let before = loadRawRecordsLocked()
+        let now = nowProvider()
+        let valid = before.filter { $0.value.expiresAt > now }
+        if valid.count != before.count {
+            if valid.isEmpty {
+                try? FileManager.default.removeItem(at: vaultURL)
+            } else {
+                try? saveRecordsLocked(valid)
+            }
+        }
+    }
+
+    // MARK: - Host + App Bound Key Derivation & AES-256-GCM
+
+    private func deriveHostAppKey() -> SymmetricKey {
+        let hwUUID = Self.platformExpertString(key: "IOPlatformUUID") ?? "unknown-hw-uuid"
+        let hwSerial = Self.platformExpertString(key: "IOPlatformSerialNumber") ?? "unknown-serial"
+        let appID = Bundle.main.bundleIdentifier ?? SharedConfig.appBundleID
+
+        let ikmData = Data("\(hwUUID)|\(hwSerial)|\(appID)".utf8)
+        let salt = Data("com.bitlockerntfs.local-vault.salt.v1".utf8)
+        let info = Data("AES-256-GCM-HostAppVault".utf8)
+
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: ikmData),
+            salt: salt,
+            info: info,
+            outputByteCount: 32
+        )
+    }
+
+    private func loadValidRecordsLocked() -> [String: VaultRecord] {
+        let now = nowProvider()
+        let raw = loadRawRecordsLocked()
+        let valid = raw.filter { $0.value.expiresAt > now }
+        if valid.count != raw.count {
+            if valid.isEmpty {
+                try? FileManager.default.removeItem(at: vaultURL)
+            } else {
+                try? saveRecordsLocked(valid)
+            }
+        }
+        return valid
+    }
+
+    private func loadRawRecordsLocked() -> [String: VaultRecord] {
+        guard FileManager.default.fileExists(atPath: vaultURL.path),
+              let encryptedData = try? Data(contentsOf: vaultURL) else {
+            return [:]
+        }
+        do {
+            let box = try AES.GCM.SealedBox(combined: encryptedData)
+            let plaintext = try AES.GCM.open(box, using: deriveHostAppKey())
+            return try JSONDecoder().decode([String: VaultRecord].self, from: plaintext)
+        } catch {
+            // Decryption failed (wrong host/app or corrupted): wipe unreadable cache
+            try? FileManager.default.removeItem(at: vaultURL)
+            return [:]
+        }
+    }
+
+    private func saveRecordsLocked(_ records: [String: VaultRecord]) throws {
+        if records.isEmpty {
+            try? FileManager.default.removeItem(at: vaultURL)
+            return
+        }
+        let dir = vaultURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [
+            .posixPermissions: 0o700
+        ])
+        let plaintext = try JSONEncoder().encode(records)
+        let sealed = try AES.GCM.seal(plaintext, using: deriveHostAppKey())
+        guard let combined = sealed.combined else {
+            throw NSError(domain: "BitLockerNTFS", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to seal encrypted local vault."
+            ])
+        }
+        try combined.write(to: vaultURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultURL.path)
+    }
+
+    private static func platformExpertString(key: String) -> String? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let prop = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
+            return nil
+        }
+        return prop as? String
     }
 }

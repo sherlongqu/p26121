@@ -348,7 +348,7 @@ public final class ExplorerViewModel: ObservableObject {
     public func forgetActiveKey() {
         guard let guid = activeSession?.volumeGUID else { return }
         KeychainStore.shared.deleteCredential(forVolumeGUID: guid)
-        statusText = "Removed saved BitLocker password from macOS Keychain."
+        statusText = "Removed cached BitLocker password from local encrypted vault."
     }
 
     public func hasSavedKey(for drive: DiskDriveItem) -> Bool {
