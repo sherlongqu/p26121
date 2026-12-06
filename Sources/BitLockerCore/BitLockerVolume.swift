@@ -79,7 +79,8 @@ public enum BitLockerParser {
         }
 
         let volumeGUID = headerBlock.readWindowsGUID(at: infoBase + 0x10)
-        let rawCipher = headerBlock.readUInt32LE(at: infoBase + 0x24)
+        // +0x24 stores the 16-bit encryption algorithm (lower 16 bits); +0x26 stores auxiliary/dataset flags.
+        let rawCipher = UInt32(headerBlock.readUInt16LE(at: infoBase + 0x24))
         guard let cipher = BitLockerCipher(rawValue: rawCipher) else {
             throw BitLockerError.unsupportedCipher(rawCipher)
         }
