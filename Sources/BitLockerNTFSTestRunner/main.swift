@@ -146,7 +146,7 @@ func synthesizeBitLockerDevice(
     func appendProtector(type: BitLockerProtectorType, initialHash: Data?, isClear: Bool) throws {
         var vmkPayload = Data(count: 28)
         writeWindowsGUID(UUID(), into: &vmkPayload, at: 0)
-        writeUInt16LE(type.rawValue, into: &vmkPayload, at: 24)
+        writeUInt16LE(type.rawValue, into: &vmkPayload, at: 26)
 
         if isClear {
             var keyPayload = Data(count: 4)

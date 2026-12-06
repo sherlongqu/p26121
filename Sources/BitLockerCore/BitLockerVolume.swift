@@ -149,10 +149,10 @@ public enum BitLockerParser {
     }
 
     private static func parseVMKEntry(_ payload: Data) -> FVEVMKEntry? {
-        // VMK payload header: GUID (16B) + NonceCounter/Time (8B) + ProtectionType (2B) + Reserved (2B) = 28 bytes
+        // VMK payload header: GUID (16B) + NonceCounter/Time (8B) + Reserved (2B) + ProtectionType (2B) = 28 bytes
         guard payload.count >= 28 else { return nil }
         let guid = payload.readWindowsGUID(at: 0)
-        let rawProt = payload.readUInt16LE(at: 24)
+        let rawProt = payload.readUInt16LE(at: 26)
         let protType = BitLockerProtectorType(rawProtectionType: rawProt)
 
         var salt: Data?
