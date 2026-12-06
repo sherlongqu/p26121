@@ -266,16 +266,27 @@ public enum ReadOnlyDeviceOpener {
     }
 
     private static func openViaPrivilegedHelper(devicePath: String) throws -> SocketBlockDevice {
-        let helperPath = try resolveHelperBinary()
+        let bundledHelper = try resolveHelperBinary()
+        // Stage helper into /tmp so root can execute it even if the .app resides inside CloudStorage.
+        let stagedHelper = "/tmp/blntfs_ro_helper"
+        try? FileManager.default.removeItem(atPath: stagedHelper)
+        try FileManager.default.copyItem(atPath: bundledHelper, toPath: stagedHelper)
+        chmod(stagedHelper, 0o755)
+
         let sockPath = "/tmp/blntfs_\(ProcessInfo.processInfo.processIdentifier)_\(UUID().uuidString.prefix(8)).sock"
+        let logPath = "/tmp/blntfs_ro_helper.log"
+        try? FileManager.default.removeItem(atPath: logPath)
         let uid = getuid()
 
-        let escapedHelper = helperPath.replacingOccurrences(of: "\"", with: "\\\"")
-        let escapedDev = devicePath.replacingOccurrences(of: "\"", with: "\\\"")
-        let escapedSock = sockPath.replacingOccurrences(of: "\"", with: "\\\"")
+        func shQuote(_ s: String) -> String {
+            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
 
-        let shellCmd = "\\\"\(escapedHelper)\\\" serve-ro \\\"\(escapedDev)\\\" --socket \\\"\(escapedSock)\\\" --uid \(uid) >/dev/null 2>&1 &"
-        let appleScriptSource = "do shell script \"\(shellCmd)\" with administrator privileges"
+        let shellCmd = "\(shQuote(stagedHelper)) serve-ro \(shQuote(devicePath)) --socket \(shQuote(sockPath)) --uid \(uid) >\(shQuote(logPath)) 2>&1 &"
+        let asEscaped = shellCmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let appleScriptSource = "do shell script \"\(asEscaped)\" with administrator privileges"
 
         let osa = Process()
         osa.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -291,14 +302,17 @@ public enum ReadOnlyDeviceOpener {
             throw BlockDeviceError.ioFailure("Administrator authorization failed: \(errMsg.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
 
-        // Wait up to 3 seconds for the socket file to be ready
-        let deadline = Date().addingTimeInterval(3.0)
+        // Wait up to 4 seconds for the socket file to be ready
+        let deadline = Date().addingTimeInterval(4.0)
         while Date() < deadline {
             if FileManager.default.fileExists(atPath: sockPath) {
                 return try SocketBlockDevice(socketPath: sockPath)
             }
             Thread.sleep(forTimeInterval: 0.05)
         }
-        throw BlockDeviceError.ioFailure("Timed out waiting for read-only device helper socket.")
+        let helperLog = (try? String(contentsOfFile: logPath, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let detail = helperLog.isEmpty ? "" : " (\(helperLog))"
+        throw BlockDeviceError.ioFailure("Timed out waiting for read-only device helper socket.\(detail)")
     }
 }
