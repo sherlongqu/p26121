@@ -156,11 +156,33 @@ public final class FileHandleBlockDevice: BlockDeviceProtocol, @unchecked Sendab
     public func read(at offset: UInt64, length: Int) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
-        guard length >= 0, offset <= totalSize, UInt64(length) <= totalSize - offset else {
+        guard length > 0 else { return Data() }
+        guard offset <= totalSize, UInt64(length) <= totalSize - offset else {
             throw BlockDeviceError.readOutOfBounds(offset: offset, length: length, capacity: totalSize)
         }
-        try handle.seek(toOffset: offset)
-        return try handle.read(upToCount: length) ?? Data()
+
+        // Raw BSD devices (/dev/rdisk*) require sector-aligned offsets and lengths.
+        let sec = UInt64(max(512, sectorSize))
+        let alignedStart = (offset / sec) * sec
+        let alignedEnd = min(totalSize, ((offset + UInt64(length) + sec - 1) / sec) * sec)
+        let alignedLen = Int(alignedEnd - alignedStart)
+
+        var buffer = Data(count: alignedLen)
+        let bytesRead = buffer.withUnsafeMutableBytes { ptr -> Int in
+            guard let base = ptr.baseAddress else { return -1 }
+            return pread(handle.fileDescriptor, base, alignedLen, off_t(alignedStart))
+        }
+        guard bytesRead >= 0 else {
+            let errStr = String(cString: strerror(errno))
+            throw BlockDeviceError.ioFailure("pread failed at \(alignedStart) (len=\(alignedLen)): \(errStr)")
+        }
+
+        let sliceStart = Int(offset - alignedStart)
+        let sliceEnd = min(bytesRead, sliceStart + length)
+        guard sliceStart < sliceEnd else {
+            return Data()
+        }
+        return buffer.subdata(in: sliceStart..<sliceEnd)
     }
 
     public func write(_ data: Data, at offset: UInt64) throws {
