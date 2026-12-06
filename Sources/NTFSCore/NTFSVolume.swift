@@ -13,6 +13,7 @@ public final class NTFSVolume: @unchecked Sendable {
 
     private let lock = NSLock()
     private var mftRecordCache: [UInt64: ParsedMFTRecord] = [:]
+    private let mftDataRuns: [NTFSDataRun]
 
     public struct ParsedMFTRecord: Sendable {
         public let recordNumber: UInt64
@@ -69,6 +70,19 @@ public final class NTFSVolume: @unchecked Sendable {
             volumeSerialNumber: serial
         )
 
+        // Parse $MFT (MFT #0) data runs so fragmented MFT records can be located accurately.
+        var parsedMFTRuns: [NTFSDataRun] = []
+        if let mft0 = try? Self.readRawMFTRecord(
+            device: device,
+            boot: self.bootSector,
+            mftRuns: [],
+            recordNumber: NTFSMFTIndex.mft.rawValue
+        ),
+           let mftDataAttr = mft0.attributes.first(where: { $0.type == NTFSAttributeType.data.rawValue && $0.name.isEmpty }) {
+            parsedMFTRuns = mftDataAttr.dataRuns
+        }
+        self.mftDataRuns = parsedMFTRuns
+
         // Parse $Volume (MFT #3) for volume label and Dirty Bit
         var parsedLabel = "NTFS Volume"
         var parsedFlags = NTFSVolumeFlags()
@@ -76,6 +90,7 @@ public final class NTFSVolume: @unchecked Sendable {
         if let volRecord = try? Self.readRawMFTRecord(
             device: device,
             boot: self.bootSector,
+            mftRuns: parsedMFTRuns,
             recordNumber: NTFSMFTIndex.volume.rawValue
         ) {
             if let nameAttr = volRecord.attributes.first(where: { $0.type == NTFSAttributeType.volumeName.rawValue }),
@@ -100,12 +115,14 @@ public final class NTFSVolume: @unchecked Sendable {
         if let rootEntries = try? Self.listDirectoryStatic(
             device: device,
             boot: self.bootSector,
+            mftRuns: parsedMFTRuns,
             mftRecordNumber: NTFSMFTIndex.rootDir.rawValue
         ) {
             if let hiberEntry = rootEntries.first(where: { $0.name.lowercased() == "hiberfil.sys" }) {
                 if let hiberRecord = try? Self.readRawMFTRecord(
                     device: device,
                     boot: self.bootSector,
+                    mftRuns: parsedMFTRuns,
                     recordNumber: hiberEntry.mftRecordNumber
                 ),
                    let dataAttr = hiberRecord.attributes.first(where: { $0.type == NTFSAttributeType.data.rawValue }) {
@@ -152,7 +169,7 @@ public final class NTFSVolume: @unchecked Sendable {
         if let cached = mftRecordCache[recordNumber] {
             return cached
         }
-        let rec = try Self.readRawMFTRecord(device: device, boot: bootSector, recordNumber: recordNumber)
+        let rec = try Self.readRawMFTRecord(device: device, boot: bootSector, mftRuns: mftDataRuns, recordNumber: recordNumber)
         mftRecordCache[recordNumber] = rec
         return rec
     }
@@ -160,13 +177,13 @@ public final class NTFSVolume: @unchecked Sendable {
     public func listDirectory(_ recordNumber: UInt64 = NTFSMFTIndex.rootDir.rawValue) throws -> [NTFSDirectoryEntry] {
         lock.lock()
         defer { lock.unlock() }
-        return try Self.listDirectoryStatic(device: device, boot: bootSector, mftRecordNumber: recordNumber)
+        return try Self.listDirectoryStatic(device: device, boot: bootSector, mftRuns: mftDataRuns, mftRecordNumber: recordNumber)
     }
 
     public func readFile(recordNumber: UInt64, offset: UInt64, length: Int) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
-        let record = try Self.readRawMFTRecord(device: device, boot: bootSector, recordNumber: recordNumber)
+        let record = try Self.readRawMFTRecord(device: device, boot: bootSector, mftRuns: mftDataRuns, recordNumber: recordNumber)
         guard let dataAttr = record.attributes.first(where: { $0.type == NTFSAttributeType.data.rawValue && $0.name.isEmpty }) else {
             return Data()
         }
@@ -193,7 +210,7 @@ public final class NTFSVolume: @unchecked Sendable {
             throw NTFSError.readOnlyVolume(readOnlyReason ?? "Read-only volume")
         }
 
-        let record = try Self.readRawMFTRecord(device: device, boot: bootSector, recordNumber: recordNumber)
+        let record = try Self.readRawMFTRecord(device: device, boot: bootSector, mftRuns: mftDataRuns, recordNumber: recordNumber)
         guard let dataAttr = record.attributes.first(where: { $0.type == NTFSAttributeType.data.rawValue && $0.name.isEmpty }) else {
             throw NTFSError.recordNotFound(recordNumber)
         }
@@ -206,7 +223,7 @@ public final class NTFSVolume: @unchecked Sendable {
             guard offset + UInt64(data.count) <= UInt64(existing.count) else {
                 throw NTFSError.writeBeyondAllocatedSize
             }
-            let mftByteOffset = try Self.mftRecordByteOffset(device: device, boot: bootSector, recordNumber: recordNumber)
+            let mftByteOffset = try Self.mftRecordByteOffset(boot: bootSector, mftRuns: mftDataRuns, recordNumber: recordNumber)
             try device.write(data, at: mftByteOffset + UInt64(payloadOffset) + offset)
             mftRecordCache.removeValue(forKey: recordNumber)
             return
@@ -257,20 +274,37 @@ public final class NTFSVolume: @unchecked Sendable {
     // MARK: - Internal Static Helpers
 
     private static func mftRecordByteOffset(
-        device: BlockDeviceProtocol,
         boot: NTFSBootSector,
+        mftRuns: [NTFSDataRun],
         recordNumber: UInt64
     ) throws -> UInt64 {
-        // For records 0..15 or direct contiguous MFT calculation
-        return boot.mftByteOffset + recordNumber * UInt64(boot.mftRecordSize)
+        let virtualOffset = recordNumber * UInt64(boot.mftRecordSize)
+        if recordNumber == 0 || mftRuns.isEmpty {
+            return boot.mftByteOffset + virtualOffset
+        }
+
+        var runStart: UInt64 = 0
+        for run in mftRuns {
+            let runBytes = run.clusterCount * UInt64(boot.clusterSize)
+            let runEnd = runStart + runBytes
+            if virtualOffset >= runStart && virtualOffset < runEnd {
+                guard let lcn = run.lcn else {
+                    throw NTFSError.recordNotFound(recordNumber)
+                }
+                return UInt64(lcn) * UInt64(boot.clusterSize) + (virtualOffset - runStart)
+            }
+            runStart = runEnd
+        }
+        throw NTFSError.recordNotFound(recordNumber)
     }
 
     private static func readRawMFTRecord(
         device: BlockDeviceProtocol,
         boot: NTFSBootSector,
+        mftRuns: [NTFSDataRun],
         recordNumber: UInt64
     ) throws -> ParsedMFTRecord {
-        let byteOffset = try mftRecordByteOffset(device: device, boot: boot, recordNumber: recordNumber)
+        let byteOffset = try mftRecordByteOffset(boot: boot, mftRuns: mftRuns, recordNumber: recordNumber)
         var raw = try device.read(at: byteOffset, length: boot.mftRecordSize)
         guard raw.count >= 48, String(data: raw.subdata(in: 0..<4), encoding: .ascii) == "FILE" else {
             throw NTFSError.corruptedMFTRecord(recordNumber)
@@ -404,9 +438,10 @@ public final class NTFSVolume: @unchecked Sendable {
     private static func listDirectoryStatic(
         device: BlockDeviceProtocol,
         boot: NTFSBootSector,
+        mftRuns: [NTFSDataRun],
         mftRecordNumber: UInt64
     ) throws -> [NTFSDirectoryEntry] {
-        let dirRecord = try readRawMFTRecord(device: device, boot: boot, recordNumber: mftRecordNumber)
+        let dirRecord = try readRawMFTRecord(device: device, boot: boot, mftRuns: mftRuns, recordNumber: mftRecordNumber)
         var entriesByName: [String: NTFSDirectoryEntry] = [:]
 
         // 1. Parse $INDEX_ROOT (0x90)
