@@ -9,6 +9,7 @@ A native user-space macOS file system extension and companion app built on Apple
 - **`NTFSCore`**: Thread-safe NTFS parser and I/O engine with Update Sequence Array (USA) fixup verification, Data Run decoding, and automatic read-only protection when Windows Dirty Bit (`$VOLUME_INFORMATION`) or Fast Startup / Hibernation (`hiberfil.sys`) is detected.
 - **`BitLockerNTFSExtension`**: FSKit `FSUnaryFileSystem` extension bridging `FSBlockDeviceResource` to `BitLockerBlockDevice` and `NTFSVolume`, handling non-blocking `probeResource`, Keychain auto-unlock, read-only downgrade, and key wiping on unmount/sleep.
 - **`BitLockerNTFSApp`**: SwiftUI menu bar companion app for volume status monitoring, passphrase / 48-digit recovery key unlock prompts, Keychain management, force read-only toggle, safe ejection, and diagnostic log export.
+- **`BitLockerNTFSCLI` (`blntfs`)**: User-space CLI tool to probe, unlock, list directories, read files, and write files on raw disk images or BSD block devices without FSKit entitlements or disabling SIP.
 
 ## Build & Test
 
@@ -16,6 +17,14 @@ Run the built-in unit and end-to-end integration test suite:
 
 ```bash
 swift run BitLockerNTFSTestRunner
+```
+
+Use the CLI tool (`blntfs`) for local testing on raw images or `/dev/rdiskXsY` devices:
+
+```bash
+swift run blntfs probe <image-or-device>
+swift run blntfs ls <image-or-device> --password "YourPassword"
+swift run blntfs cat <image-or-device> --file hello.txt --recovery 000121-...
 ```
 
 Build and package the `.app` and `.appex` bundle:

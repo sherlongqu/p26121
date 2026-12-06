@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Errors thrown by block device operations.
 public enum BlockDeviceError: Error, LocalizedError, Sendable {
@@ -125,10 +126,27 @@ public final class FileHandleBlockDevice: BlockDeviceProtocol, @unchecked Sendab
             ? try FileHandle(forReadingFrom: url)
             : try FileHandle(forUpdating: url)
         self.handle = handle
-        self.sectorSize = sectorSize
         self.isReadOnly = readOnly
-        let end = try handle.seekToEnd()
-        self.totalSize = end
+
+        // Query macOS BSD block device geometry via ioctl if applicable; fallback to file end offset.
+        var detectedSectorSize = sectorSize
+        var detectedTotalSize: UInt64 = 0
+        let fd = handle.fileDescriptor
+
+        var blockSize: UInt32 = 0
+        var blockCount: UInt64 = 0
+        // DKIOCGETBLOCKSIZE = _IOR('d', 24, uint32_t) = 0x40046418
+        // DKIOCGETBLOCKCOUNT = _IOR('d', 25, uint64_t) = 0x40086419
+        if ioctl(fd, 0x40046418, &blockSize) == 0 && blockSize > 0,
+           ioctl(fd, 0x40086419, &blockCount) == 0 && blockCount > 0 {
+            detectedSectorSize = Int(blockSize)
+            detectedTotalSize = blockCount * UInt64(blockSize)
+        } else {
+            detectedTotalSize = try handle.seekToEnd()
+        }
+
+        self.sectorSize = detectedSectorSize
+        self.totalSize = detectedTotalSize
     }
 
     deinit {

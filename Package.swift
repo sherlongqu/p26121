@@ -12,7 +12,8 @@ let package = Package(
         .library(name: "NTFSCore", targets: ["NTFSCore"]),
         .executable(name: "BitLockerNTFSExtension", targets: ["BitLockerNTFSExtension"]),
         .executable(name: "BitLockerNTFSApp", targets: ["BitLockerNTFSApp"]),
-        .executable(name: "BitLockerNTFSTestRunner", targets: ["BitLockerNTFSTestRunner"])
+        .executable(name: "BitLockerNTFSTestRunner", targets: ["BitLockerNTFSTestRunner"]),
+        .executable(name: "blntfs", targets: ["BitLockerNTFSCLI"])
     ],
     targets: [
         .target(
@@ -47,6 +48,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "BitLockerNTFSTestRunner",
+            dependencies: ["Shared", "BitLockerCore", "NTFSCore"]
+        ),
+        .executableTarget(
+            name: "BitLockerNTFSCLI",
             dependencies: ["Shared", "BitLockerCore", "NTFSCore"]
         ),
         .testTarget(
