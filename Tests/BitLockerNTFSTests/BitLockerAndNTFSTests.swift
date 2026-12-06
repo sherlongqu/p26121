@@ -219,7 +219,9 @@ final class BitLockerAndNTFSTests: XCTestCase {
 
         let infoBase = 0x40
         writeUInt32LE(UInt32(totalMetadataSize), into: &fveBlock, at: infoBase + 0x00)
-        writeUInt32LE(UInt32(infoHeaderSize), into: &fveBlock, at: infoBase + 0x0C)
+        writeUInt32LE(1, into: &fveBlock, at: infoBase + 0x04)
+        writeUInt32LE(UInt32(infoHeaderSize), into: &fveBlock, at: infoBase + 0x08)
+        writeUInt32LE(UInt32(totalMetadataSize), into: &fveBlock, at: infoBase + 0x0C)
         writeWindowsGUID(volumeGUID, into: &fveBlock, at: infoBase + 0x10)
         writeUInt32LE(cipher.rawValue, into: &fveBlock, at: infoBase + 0x24)
         fveBlock.append(entriesData)

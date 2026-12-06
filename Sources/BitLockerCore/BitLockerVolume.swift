@@ -44,18 +44,25 @@ public enum BitLockerParser {
 
     /// Reads and parses the first valid FVE metadata block from the boot sector's 3 redundant copies.
     public static func parseMetadata(from device: BlockDeviceProtocol, boot: BitLockerBootSector) throws -> FVEMetadata {
+        guard !boot.fveMetadataOffsets.isEmpty else {
+            throw BitLockerError.corruptedMetadata("Boot sector contains no valid FVE metadata offsets.")
+        }
+        var errors: [String] = []
         for offset in boot.fveMetadataOffsets {
-            if let meta = try? parseSingleMetadataBlock(from: device, at: offset) {
-                return meta
+            do {
+                return try parseSingleMetadataBlock(from: device, at: offset)
+            } catch {
+                errors.append(String(format: "0x%llX: %@", offset, error.localizedDescription))
             }
         }
-        throw BitLockerError.invalidMetadataHeader
+        throw BitLockerError.corruptedMetadata("Failed all FVE metadata blocks (\(errors.joined(separator: "; ")))")
     }
 
     private static func parseSingleMetadataBlock(from device: BlockDeviceProtocol, at offset: UInt64) throws -> FVEMetadata {
         let headerBlock = try device.read(at: offset, length: 112)
         guard headerBlock.subdata(in: 0..<8) == bitLockerSignature else {
-            throw BitLockerError.invalidMetadataHeader
+            let sigHex = headerBlock.prefix(8).map { String(format: "%02X", $0) }.joined()
+            throw BitLockerError.corruptedMetadata("Missing -FVE-FS- signature at metadata block (got \(sigHex))")
         }
 
         // FVE Block Header (64 bytes)
@@ -65,9 +72,10 @@ public enum BitLockerParser {
         // FVE Information Header (48 bytes starting at 0x40)
         let infoBase = 0x40
         let totalMetadataSize = Int(headerBlock.readUInt32LE(at: infoBase + 0x00))
-        let infoHeaderSize = Int(headerBlock.readUInt32LE(at: infoBase + 0x0C))
-        guard totalMetadataSize >= infoHeaderSize, totalMetadataSize <= 1024 * 1024 else {
-            throw BitLockerError.invalidMetadataHeader
+        let rawHeaderSize = Int(headerBlock.readUInt32LE(at: infoBase + 0x08))
+        let infoHeaderSize = rawHeaderSize >= 48 ? rawHeaderSize : 48
+        guard totalMetadataSize >= infoHeaderSize, totalMetadataSize <= 4 * 1024 * 1024 else {
+            throw BitLockerError.corruptedMetadata("Unexpected metadata sizes (total=\(totalMetadataSize), header=\(rawHeaderSize))")
         }
 
         let volumeGUID = headerBlock.readWindowsGUID(at: infoBase + 0x10)
