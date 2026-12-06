@@ -149,6 +149,9 @@ func runProbe(path: String) throws {
         print("Description: \(meta.description.isEmpty ? "(none)" : meta.description)")
         print("Cipher: \(meta.cipher.displayName)")
         print("Protectors: ClearKey=\(meta.hasClearKey), Password=\(meta.supportsUserPassword), RecoveryKey=\(meta.supportsRecoveryPassword)")
+        if meta.vmkEntries.isEmpty {
+            print("FVE Datums: \(meta.debugDatumSummary.joined(separator: " | "))")
+        }
     } else if NTFSVolume.isNTFSBootSector(sector0) {
         let ntfs = try NTFSVolume(device: dev, forceReadOnly: true)
         print("Type: Plain NTFS")

@@ -94,15 +94,19 @@ public enum BitLockerParser {
         var description = ""
         var vmkEntries: [FVEVMKEntry] = []
         var encryptedFVEK: FVEAESCCMBlob?
+        var datumSummary: [String] = []
 
         while cursor + 8 <= fullBlock.count {
             let entrySize = Int(fullBlock.readUInt16LE(at: cursor))
+            let entryType = fullBlock.readUInt16LE(at: cursor + 2)
             let valueType = fullBlock.readUInt16LE(at: cursor + 4)
 
             guard entrySize >= 8, cursor + entrySize <= fullBlock.count else {
+                datumSummary.append("stop@\(cursor): size=\(entrySize) rem=\(fullBlock.count - cursor)")
                 break
             }
 
+            datumSummary.append(String(format: "entry=0x%04X val=0x%04X size=%d", entryType, valueType, entrySize))
             let payload = fullBlock.subdata(in: (cursor + 8)..<(cursor + entrySize))
 
             if valueType == FVEDatumValueType.unicodeString.rawValue {
@@ -130,7 +134,8 @@ public enum BitLockerParser {
             encryptedVolumeSize: encryptedVolumeSize,
             vmkEntries: vmkEntries,
             encryptedFVEK: encryptedFVEK,
-            bootSectorsBackupOffset: bootSectorsBackupOffset
+            bootSectorsBackupOffset: bootSectorsBackupOffset,
+            debugDatumSummary: datumSummary
         )
     }
 

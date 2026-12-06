@@ -130,6 +130,7 @@ public struct FVEMetadata: Sendable {
     public let vmkEntries: [FVEVMKEntry]
     public let encryptedFVEK: FVEAESCCMBlob?
     public let bootSectorsBackupOffset: UInt64
+    public let debugDatumSummary: [String]
 
     public var hasClearKey: Bool {
         vmkEntries.contains { $0.protectionType == .clearKey && $0.clearVMK != nil }
