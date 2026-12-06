@@ -312,6 +312,9 @@ public enum ReadOnlyDeviceOpener {
         }
         let helperLog = (try? String(contentsOfFile: logPath, encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if helperLog.contains("Operation not permitted") || helperLog.contains("errno=1") {
+            throw BlockDeviceError.ioFailure("macOS blocked access to external disk (TCC). Grant Full Disk Access to BitLockerNTFS.app in System Settings -> Privacy & Security -> Full Disk Access.")
+        }
         let detail = helperLog.isEmpty ? "" : " (\(helperLog))"
         throw BlockDeviceError.ioFailure("Timed out waiting for read-only device helper socket.\(detail)")
     }

@@ -122,16 +122,22 @@ public final class FileHandleBlockDevice: BlockDeviceProtocol, @unchecked Sendab
     public let isReadOnly: Bool
 
     public init(url: URL, sectorSize: Int = 512, readOnly: Bool = false) throws {
-        let handle = readOnly
-            ? try FileHandle(forReadingFrom: url)
-            : try FileHandle(forUpdating: url)
+        let flags = readOnly ? O_RDONLY : O_RDWR
+        let fd = Darwin.open(url.path, flags)
+        guard fd >= 0 else {
+            let errCode = errno
+            let errMsg = String(cString: strerror(errCode))
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errCode), userInfo: [
+                NSLocalizedDescriptionKey: "Cannot open \(url.path): \(errMsg) (errno=\(errCode))"
+            ])
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         self.handle = handle
         self.isReadOnly = readOnly
 
         // Query macOS BSD block device geometry via ioctl if applicable; fallback to file end offset.
         var detectedSectorSize = sectorSize
         var detectedTotalSize: UInt64 = 0
-        let fd = handle.fileDescriptor
 
         var blockSize: UInt32 = 0
         var blockCount: UInt64 = 0

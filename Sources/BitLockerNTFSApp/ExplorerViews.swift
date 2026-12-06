@@ -31,6 +31,16 @@ public struct ExplorerMainView: View {
                             .font(.caption)
                             .lineLimit(2)
                         Spacer()
+                        if err.contains("Full Disk Access") {
+                            Button("Open Settings") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            .font(.caption.bold())
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
                         Button("Dismiss") {
                             vm.errorBanner = nil
                         }
