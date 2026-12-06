@@ -97,7 +97,6 @@ public enum BitLockerParser {
 
         while cursor + 8 <= fullBlock.count {
             let entrySize = Int(fullBlock.readUInt16LE(at: cursor))
-            let entryType = fullBlock.readUInt16LE(at: cursor + 2)
             let valueType = fullBlock.readUInt16LE(at: cursor + 4)
 
             guard entrySize >= 8, cursor + entrySize <= fullBlock.count else {
@@ -106,20 +105,17 @@ public enum BitLockerParser {
 
             let payload = fullBlock.subdata(in: (cursor + 8)..<(cursor + entrySize))
 
-            if entryType == FVEDatumType.unicodeString.rawValue,
-               valueType == FVEDatumValueType.unicodeString.rawValue {
+            if valueType == FVEDatumValueType.unicodeString.rawValue {
                 if let str = String(data: payload, encoding: .utf16LittleEndian) {
                     description = str.trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
                 }
-            } else if entryType == FVEDatumType.vmk.rawValue,
-                      valueType == FVEDatumValueType.vmk.rawValue {
+            } else if valueType == FVEDatumValueType.vmk.rawValue {
                 if let vmk = parseVMKEntry(payload) {
                     vmkEntries.append(vmk)
                 }
-            } else if entryType == 0x000B || valueType == FVEDatumValueType.aesCcmEncrypted.rawValue {
-                // FVEK datum (entryType 0x000B or 0x0003 depending on version; valueType 0x0005 is AES-CCM)
-                if valueType == FVEDatumValueType.aesCcmEncrypted.rawValue,
-                   let blob = parseAESCCMBlob(payload) {
+            } else if valueType == FVEDatumValueType.aesCcmEncrypted.rawValue {
+                // Top-level AES-CCM datum is the encrypted FVEK (entryType 0x0003 / 0x000B)
+                if let blob = parseAESCCMBlob(payload) {
                     encryptedFVEK = blob
                 }
             }
