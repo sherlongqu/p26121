@@ -149,9 +149,13 @@ func runProbe(path: String) throws {
         print("Description: \(meta.description.isEmpty ? "(none)" : meta.description)")
         print("Cipher: \(meta.cipher.displayName)")
         print("Protectors: ClearKey=\(meta.hasClearKey), Password=\(meta.supportsUserPassword), RecoveryKey=\(meta.supportsRecoveryPassword)")
-        if meta.vmkEntries.isEmpty {
-            print("FVE Datums: \(meta.debugDatumSummary.joined(separator: " | "))")
+        for (i, vmk) in meta.vmkEntries.enumerated() {
+            print(String(format: "  VMK[%d]: prot=0x%04X (%@) guid=%@ hasSalt=%@ hasEncVMK=%@ hasClear=%@",
+                         i, vmk.rawProtectionType, String(describing: vmk.protectionType),
+                         vmk.guid.uuidString,
+                         "\(vmk.salt != nil)", "\(vmk.encryptedVMK != nil)", "\(vmk.clearVMK != nil)"))
         }
+        print("FVE Datums: \(meta.debugDatumSummary.joined(separator: " | "))")
     } else if NTFSVolume.isNTFSBootSector(sector0) {
         let ntfs = try NTFSVolume(device: dev, forceReadOnly: true)
         print("Type: Plain NTFS")
