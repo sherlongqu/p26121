@@ -303,22 +303,67 @@ func readExact(fd: Int32, count: Int) -> Data? {
     return ok ? buf : nil
 }
 
+private nonisolated(unsafe) var serveShouldStop: sig_atomic_t = 0
+
+private func handleStopSignal(_ sig: Int32) {
+    serveShouldStop = 1
+}
+
 func runServeReadOnly(path: String, opts: ParsedOptions) throws {
     guard let sockPath = opts.socketPath else {
         throw CLIError.invalidArguments("--socket <path> is required for 'serve-ro'.")
     }
-    signal(SIGPIPE, SIG_IGN)
+    guard !sockPath.contains(".."),
+          sockPath.range(
+            of: "^/(private/)?(var/folders/[A-Za-z0-9_/+=-]+/T|tmp)/blntfs_[0-9]+_[A-Za-z0-9]{8}\\.sock$",
+            options: .regularExpression
+          ) != nil else {
+        throw CLIError.invalidArguments("Rejected unsafe socket path: \(sockPath)")
+    }
 
-    let dev = try FileHandleBlockDevice(url: URL(fileURLWithPath: path), readOnly: true)
-    unlink(sockPath)
+    // When invoked via sudo, enforce /dev/r?disk... device path and bind to SUDO_UID so callers cannot spoof --uid.
+    var effectiveTargetUID = opts.targetUID
+    if let sudoUIDStr = ProcessInfo.processInfo.environment["SUDO_UID"] {
+        guard path.range(of: "^/dev/r?disk[0-9]+(s[0-9]+)?$", options: .regularExpression) != nil else {
+            throw CLIError.invalidArguments("Rejected device path under sudo: \(path)")
+        }
+        guard let sudoUID = uid_t(sudoUIDStr), sudoUID > 0 else {
+            throw CLIError.invalidArguments("Invalid SUDO_UID.")
+        }
+        effectiveTargetUID = sudoUID
+    }
+
+    signal(SIGPIPE, SIG_IGN)
+    var sa = sigaction()
+    sa.__sigaction_u.__sa_handler = handleStopSignal
+    sigemptyset(&sa.sa_mask)
+    sa.sa_flags = 0
+    sigaction(SIGTERM, &sa, nil)
+    sigaction(SIGINT, &sa, nil)
+
+    // Probe geometry once, then immediately close the descriptor so the BSD media node is not held open.
+    let probeDev = try FileHandleBlockDevice(url: URL(fileURLWithPath: path), readOnly: true)
+    let probedSectorSize = probeDev.sectorSize
+    let probedTotalSize = probeDev.totalSize
+    probeDev.close()
+
+    var st = stat()
+    if lstat(sockPath, &st) == 0 {
+        guard (st.st_mode & S_IFMT) == S_IFSOCK else {
+            throw CLIError.invalidArguments("Refusing to overwrite non-socket file at \(sockPath).")
+        }
+        unlink(sockPath)
+    }
 
     let serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
     guard serverFD >= 0 else {
         throw BlockDeviceError.ioFailure("Failed to create Unix socket.")
     }
+    var serverOpen = true
+    var socketUnlinked = false
     defer {
-        close(serverFD)
-        unlink(sockPath)
+        if serverOpen { close(serverFD) }
+        if !socketUnlinked { unlink(sockPath) }
     }
 
     var addr = sockaddr_un()
@@ -342,75 +387,114 @@ func runServeReadOnly(path: String, opts: ParsedOptions) throws {
         throw BlockDeviceError.ioFailure("Failed to bind Unix socket at \(sockPath).")
     }
 
-    if let targetUID = opts.targetUID {
+    if let targetUID = effectiveTargetUID {
         chown(sockPath, targetUID, gid_t(bitPattern: -1))
     }
     chmod(sockPath, 0o600)
 
-    guard listen(serverFD, 4) == 0 else {
+    guard listen(serverFD, 1) == 0 else {
         throw BlockDeviceError.ioFailure("Failed to listen on Unix socket.")
     }
 
-    var running = true
-    let maxReadChunk: UInt64 = 64 * 1024 * 1024
-    while running {
-        let clientFD = accept(serverFD, nil, nil)
-        if clientFD < 0 { break }
+    // Single-client lifetime: wait up to 15s for the parent app to connect, then exit cleanly on disconnect.
+    var acceptPFD = pollfd(fd: serverFD, events: Int16(POLLIN), revents: 0)
+    let acceptReady = Darwin.poll(&acceptPFD, 1, 15_000)
+    guard acceptReady > 0, serveShouldStop == 0 else {
+        return
+    }
 
-        // Enforce peer UID matches the authorized user who spawned the helper
-        if let expectedUID = opts.targetUID {
-            var peerUID: uid_t = 0
-            var peerGID: gid_t = 0
-            if getpeereid(clientFD, &peerUID, &peerGID) != 0 || peerUID != expectedUID {
-                close(clientFD)
-                continue
-            }
+    let clientFD = accept(serverFD, nil, nil)
+    // Close listening socket and unlink path immediately after single-client accept.
+    close(serverFD)
+    serverOpen = false
+    unlink(sockPath)
+    socketUnlinked = true
+
+    guard clientFD >= 0 else {
+        return
+    }
+    defer { close(clientFD) }
+
+    // Enforce peer UID matches the authorized user who spawned the helper.
+    if let expectedUID = effectiveTargetUID {
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        if getpeereid(clientFD, &peerUID, &peerGID) != 0 || peerUID != expectedUID {
+            return
+        }
+    }
+
+    // Handshake: sectorSize (UInt64 LE) + totalSize (UInt64 LE)
+    var handshake = Data(capacity: 16)
+    var secLE = UInt64(probedSectorSize).littleEndian
+    var totLE = probedTotalSize.littleEndian
+    withUnsafeBytes(of: &secLE) { handshake.append(contentsOf: $0) }
+    withUnsafeBytes(of: &totLE) { handshake.append(contentsOf: $0) }
+    guard writeExact(fd: clientFD, data: handshake) else {
+        return
+    }
+
+    var activeDev: FileHandleBlockDevice? = nil
+    defer { activeDev?.close() }
+    let maxReadChunk: UInt64 = 64 * 1024 * 1024
+
+    while serveShouldStop == 0 {
+        var clientPFD = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
+        let pollRes = Darwin.poll(&clientPFD, 1, 1_000)
+        if pollRes == 0 {
+            // Release kernel BSD media descriptor after 1s of idle time so sleep/unplug never deadlocks IOMediaBSDClient.
+            activeDev?.close()
+            activeDev = nil
+            continue
+        }
+        if pollRes < 0 {
+            if errno == EINTR && serveShouldStop == 0 { continue }
+            break
+        }
+        if (clientPFD.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0,
+           (clientPFD.revents & Int16(POLLIN)) == 0 {
+            break
         }
 
-        // Handshake: sectorSize (UInt64 LE) + totalSize (UInt64 LE)
-        var handshake = Data(capacity: 16)
-        var secLE = UInt64(dev.sectorSize).littleEndian
-        var totLE = dev.totalSize.littleEndian
-        withUnsafeBytes(of: &secLE) { handshake.append(contentsOf: $0) }
-        withUnsafeBytes(of: &totLE) { handshake.append(contentsOf: $0) }
-        guard writeExact(fd: clientFD, data: handshake) else {
-            close(clientFD)
+        guard let req = readExact(fd: clientFD, count: 16) else {
+            break
+        }
+        let offset = req.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt64.self).littleEndian }
+        let length = req.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt64.self).littleEndian }
+
+        if offset == UInt64.max && length == 0 {
+            break
+        }
+
+        guard length <= maxReadChunk else {
+            var errLE = Int64(-1).littleEndian
+            var respHeader = Data()
+            withUnsafeBytes(of: &errLE) { respHeader.append(contentsOf: $0) }
+            _ = writeExact(fd: clientFD, data: respHeader)
             continue
         }
 
-        while let req = readExact(fd: clientFD, count: 16) {
-            let offset = req.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt64.self).littleEndian }
-            let length = req.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt64.self).littleEndian }
-
-            if offset == UInt64.max && length == 0 {
-                running = false
+        do {
+            if activeDev == nil {
+                activeDev = try FileHandleBlockDevice(url: URL(fileURLWithPath: path), readOnly: true)
+            }
+            let data = try activeDev!.read(at: offset, length: Int(length))
+            var lenLE = Int64(data.count).littleEndian
+            var respHeader = Data()
+            withUnsafeBytes(of: &lenLE) { respHeader.append(contentsOf: $0) }
+            if !writeExact(fd: clientFD, data: respHeader) || (!data.isEmpty && !writeExact(fd: clientFD, data: data)) {
                 break
             }
-
-            guard length <= maxReadChunk else {
-                var errLE = Int64(-1).littleEndian
-                var respHeader = Data()
-                withUnsafeBytes(of: &errLE) { respHeader.append(contentsOf: $0) }
-                _ = writeExact(fd: clientFD, data: respHeader)
-                continue
-            }
-
-            do {
-                let data = try dev.read(at: offset, length: Int(length))
-                var lenLE = Int64(data.count).littleEndian
-                var respHeader = Data()
-                withUnsafeBytes(of: &lenLE) { respHeader.append(contentsOf: $0) }
-                if !writeExact(fd: clientFD, data: respHeader) || (!data.isEmpty && !writeExact(fd: clientFD, data: data)) {
-                    break
-                }
-            } catch {
-                var errLE = Int64(-1).littleEndian
-                var respHeader = Data()
-                withUnsafeBytes(of: &errLE) { respHeader.append(contentsOf: $0) }
-                _ = writeExact(fd: clientFD, data: respHeader)
+        } catch {
+            activeDev?.close()
+            activeDev = nil
+            var errLE = Int64(-1).littleEndian
+            var respHeader = Data()
+            withUnsafeBytes(of: &errLE) { respHeader.append(contentsOf: $0) }
+            if !writeExact(fd: clientFD, data: respHeader) {
+                break
             }
         }
-        close(clientFD)
     }
 }
 

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import LocalAuthentication
 import Shared
 
 /// Thread-safe read-only `BlockDeviceProtocol` backed by a privileged `blntfs serve-ro` Unix socket.
@@ -18,6 +19,12 @@ public final class SocketBlockDevice: BlockDeviceProtocol, @unchecked Sendable {
         guard sockFD >= 0 else {
             throw BlockDeviceError.ioFailure("Failed to create client Unix socket.")
         }
+
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(sockFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 15, tv_usec: 0)
+        _ = setsockopt(sockFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(sockFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -68,6 +75,7 @@ public final class SocketBlockDevice: BlockDeviceProtocol, @unchecked Sendable {
         withUnsafeBytes(of: &zeroLen) { req.append(contentsOf: $0) }
         _ = Self.writeExact(fd: fd, data: req)
         close(fd)
+        unlink(socketPath)
     }
 
     public func read(at offset: UInt64, length: Int) throws -> Data {
@@ -224,8 +232,149 @@ public enum DiskScanner {
     }
 }
 
-/// Opens a `BlockDeviceProtocol` in strict read-only mode, prompting for macOS admin authorization
-/// via `osascript` if direct `/dev/rdisk*` read permission is denied.
+/// Manages optional one-time installation of the root-owned read-only helper and Touch ID authentication.
+public enum TouchIDHelperManager {
+    public static let installedHelperPath = "/usr/local/libexec/blntfs-ro-helper"
+    public static let sudoersFilePath = "/etc/sudoers.d/bitlockerntfs"
+
+    public static var isInstalled: Bool {
+        var helperStat = stat()
+        guard lstat(installedHelperPath, &helperStat) == 0,
+              (helperStat.st_mode & S_IFMT) == S_IFREG,
+              helperStat.st_uid == 0,
+              (helperStat.st_mode & 0o022) == 0,
+              access(installedHelperPath, X_OK) == 0 else {
+            return false
+        }
+        var sudoStat = stat()
+        guard lstat(sudoersFilePath, &sudoStat) == 0,
+              (sudoStat.st_mode & S_IFMT) == S_IFREG,
+              sudoStat.st_uid == 0 else {
+            return false
+        }
+        return true
+    }
+
+    public static func install(fromBundledHelper bundledHelper: String) throws {
+        let userName = NSUserName()
+        guard userName.range(of: "^[A-Za-z0-9_.-]+$", options: .regularExpression) != nil else {
+            throw BlockDeviceError.ioFailure("Unsupported username for sudoers configuration.")
+        }
+
+        let privateDir = try ensurePrivateRunDirectory()
+        let sourceHelper: String
+        if bundledHelper.contains("/Library/CloudStorage/") {
+            let staged = privateDir.appendingPathComponent("blntfs_install_src").path
+            try? FileManager.default.removeItem(atPath: staged)
+            try FileManager.default.copyItem(atPath: bundledHelper, toPath: staged)
+            chmod(staged, 0o755)
+            sourceHelper = staged
+        } else {
+            sourceHelper = bundledHelper
+        }
+
+        let tmpSudoers = privateDir.appendingPathComponent("bitlockerntfs.sudoers.tmp").path
+        try? FileManager.default.removeItem(atPath: tmpSudoers)
+        let ruleContent = "\(userName) ALL=(root) NOPASSWD: \(installedHelperPath) serve-ro /dev/rdisk*\n"
+        try ruleContent.write(toFile: tmpSudoers, atomically: true, encoding: .utf8)
+        chmod(tmpSudoers, 0o600)
+
+        defer {
+            try? FileManager.default.removeItem(atPath: tmpSudoers)
+            if bundledHelper.contains("/Library/CloudStorage/") {
+                try? FileManager.default.removeItem(atPath: sourceHelper)
+            }
+        }
+
+        let shellCmd = [
+            "mkdir -p /usr/local/libexec",
+            "chown root:wheel /usr/local/libexec",
+            "chmod 0755 /usr/local/libexec",
+            "cp \(shQuote(sourceHelper)) \(shQuote(installedHelperPath))",
+            "chown root:wheel \(shQuote(installedHelperPath))",
+            "chmod 0755 \(shQuote(installedHelperPath))",
+            "/usr/sbin/visudo -cf \(shQuote(tmpSudoers))",
+            "mkdir -p /etc/sudoers.d",
+            "mv \(shQuote(tmpSudoers)) \(shQuote(sudoersFilePath))",
+            "chown root:wheel \(shQuote(sudoersFilePath))",
+            "chmod 0440 \(shQuote(sudoersFilePath))"
+        ].joined(separator: " && ")
+
+        try runAdminAppleScript(shellCommand: shellCmd)
+    }
+
+    public static func uninstall() throws {
+        let shellCmd = "rm -f \(shQuote(installedHelperPath)) \(shQuote(sudoersFilePath))"
+        try runAdminAppleScript(shellCommand: shellCmd)
+    }
+
+    public static func authenticateWithTouchID(reason: String) throws {
+        let context = LAContext()
+        var authError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
+            throw BlockDeviceError.ioFailure(
+                "Biometric or system authentication unavailable: \(authError?.localizedDescription ?? "Unknown error")"
+            )
+        }
+
+        let sema = DispatchSemaphore(value: 0)
+        final class AuthResultBox: @unchecked Sendable {
+            var success = false
+            var error: Error?
+        }
+        let result = AuthResultBox()
+
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, err in
+            result.success = ok
+            result.error = err
+            sema.signal()
+        }
+        sema.wait()
+
+        guard result.success else {
+            let reasonMsg = result.error?.localizedDescription ?? "Authentication canceled"
+            throw BlockDeviceError.ioFailure("Authentication canceled or failed: \(reasonMsg)")
+        }
+    }
+
+    fileprivate static func ensurePrivateRunDirectory() throws -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let privateDir = appSupport.appendingPathComponent("\(SharedConfig.appBundleID)/run", isDirectory: true)
+        try FileManager.default.createDirectory(at: privateDir, withIntermediateDirectories: true, attributes: [
+            .posixPermissions: 0o700
+        ])
+        return privateDir
+    }
+
+    fileprivate static func shQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    fileprivate static func runAdminAppleScript(shellCommand: String) throws {
+        let asEscaped = shellCommand
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let appleScriptSource = "do shell script \"\(asEscaped)\" with administrator privileges"
+
+        let osa = Process()
+        osa.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        osa.arguments = ["-e", appleScriptSource]
+        let errPipe = Pipe()
+        osa.standardError = errPipe
+
+        try osa.run()
+        osa.waitUntilExit()
+
+        guard osa.terminationStatus == 0 else {
+            let errMsg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "Authorization canceled"
+            throw BlockDeviceError.ioFailure("Administrator authorization failed: \(errMsg.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+    }
+}
+
+/// Opens a `BlockDeviceProtocol` in strict read-only mode, using Touch ID + installed root helper when available,
+/// or prompting for macOS admin authorization via `osascript` if direct `/dev/rdisk*` read permission is denied.
 public enum ReadOnlyDeviceOpener {
     public static func openReadOnly(path: String) throws -> BlockDeviceProtocol {
         let url = URL(fileURLWithPath: path)
@@ -247,7 +396,7 @@ public enum ReadOnlyDeviceOpener {
         }
     }
 
-    private static func resolveHelperBinary() throws -> String {
+    public static func resolveHelperBinary() throws -> String {
         // 1. Bundled inside BitLockerNTFS.app/Contents/MacOS/blntfs
         if let execURL = Bundle.main.executableURL {
             let sibling = execURL.deletingLastPathComponent().appendingPathComponent("blntfs")
@@ -255,87 +404,107 @@ public enum ReadOnlyDeviceOpener {
                 return sibling.path
             }
         }
-        // 2. Fallback to SwiftPM debug/release bin directory next to current executable
-        if let execURL = Bundle.main.executableURL {
-            let candidate = execURL.deletingLastPathComponent().appendingPathComponent("blntfs")
-            if FileManager.default.isExecutableFile(atPath: candidate.path) {
-                return candidate.path
-            }
-        }
         throw BlockDeviceError.ioFailure("Could not locate 'blntfs' read-only helper binary inside app bundle.")
     }
 
     private static func openViaPrivilegedHelper(devicePath: String) throws -> SocketBlockDevice {
-        // Validate strict /dev/rdisk... device path format before passing to privileged helper
+        // Validate strict /dev/r?disk... device path format and normalize to /dev/rdisk...
         guard devicePath.range(of: "^/dev/r?disk[0-9]+(s[0-9]+)?$", options: .regularExpression) != nil else {
             throw BlockDeviceError.ioFailure("Rejected invalid device path: \(devicePath)")
         }
+        let normalizedDevice = devicePath.hasPrefix("/dev/disk")
+            ? "/dev/r" + devicePath.dropFirst("/dev/".count)
+            : devicePath
 
-        let bundledHelper = try resolveHelperBinary()
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let privateDir = appSupport.appendingPathComponent("\(SharedConfig.appBundleID)/run", isDirectory: true)
-        try FileManager.default.createDirectory(at: privateDir, withIntermediateDirectories: true, attributes: [
-            .posixPermissions: 0o700
-        ])
-
-        // Use bundled helper directly when installed in /Applications (inherits app Full Disk Access);
-        // only stage into private 0700 dir if running directly from CloudStorage.
-        let executableHelper: String
-        if bundledHelper.contains("/Library/CloudStorage/") {
-            let stagedHelper = privateDir.appendingPathComponent("blntfs_ro_helper").path
-            try? FileManager.default.removeItem(atPath: stagedHelper)
-            try FileManager.default.copyItem(atPath: bundledHelper, toPath: stagedHelper)
-            chmod(stagedHelper, 0o755)
-            executableHelper = stagedHelper
-        } else {
-            executableHelper = bundledHelper
-        }
-
+        let privateDir = try TouchIDHelperManager.ensurePrivateRunDirectory()
+        let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8))
         // Use per-user private NSTemporaryDirectory (/var/folders/.../T/, mode 0700) for short socket path (< 104 bytes)
         let sockPath = FileManager.default.temporaryDirectory
-            .appendingPathComponent("blntfs_\(ProcessInfo.processInfo.processIdentifier)_\(UUID().uuidString.prefix(8)).sock")
+            .appendingPathComponent("blntfs_\(ProcessInfo.processInfo.processIdentifier)_\(token).sock")
             .path
         let logPath = privateDir.appendingPathComponent("helper.log").path
         try? FileManager.default.removeItem(atPath: logPath)
         let uid = getuid()
 
-        func shQuote(_ s: String) -> String {
-            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        var spawnedProcess: Process?
+        let usedTouchIDHelper: Bool
+
+        if TouchIDHelperManager.isInstalled {
+            usedTouchIDHelper = true
+            try TouchIDHelperManager.authenticateWithTouchID(
+                reason: "Unlock read-only access to \(normalizedDevice)"
+            )
+
+            FileManager.default.createFile(atPath: logPath, contents: nil, attributes: [.posixPermissions: 0o600])
+            let logHandle = try FileHandle(forWritingTo: URL(fileURLWithPath: logPath))
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            proc.arguments = [
+                "-n",
+                TouchIDHelperManager.installedHelperPath,
+                "serve-ro",
+                normalizedDevice,
+                "--socket",
+                sockPath,
+                "--uid",
+                "\(uid)"
+            ]
+            proc.standardOutput = logHandle
+            proc.standardError = logHandle
+            try proc.run()
+            try? logHandle.close()
+            spawnedProcess = proc
+        } else {
+            usedTouchIDHelper = false
+            let bundledHelper = try resolveHelperBinary()
+
+            // Use bundled helper directly when installed in /Applications (inherits app Full Disk Access);
+            // only stage into private 0700 dir if running directly from CloudStorage.
+            let executableHelper: String
+            if bundledHelper.contains("/Library/CloudStorage/") {
+                let stagedHelper = privateDir.appendingPathComponent("blntfs_ro_helper").path
+                try? FileManager.default.removeItem(atPath: stagedHelper)
+                try FileManager.default.copyItem(atPath: bundledHelper, toPath: stagedHelper)
+                chmod(stagedHelper, 0o755)
+                executableHelper = stagedHelper
+            } else {
+                executableHelper = bundledHelper
+            }
+
+            let shellCmd = "\(TouchIDHelperManager.shQuote(executableHelper)) serve-ro \(TouchIDHelperManager.shQuote(normalizedDevice)) --socket \(TouchIDHelperManager.shQuote(sockPath)) --uid \(uid) >\(TouchIDHelperManager.shQuote(logPath)) 2>&1 &"
+            try TouchIDHelperManager.runAdminAppleScript(shellCommand: shellCmd)
         }
 
-        let shellCmd = "\(shQuote(executableHelper)) serve-ro \(shQuote(devicePath)) --socket \(shQuote(sockPath)) --uid \(uid) >\(shQuote(logPath)) 2>&1 &"
-        let asEscaped = shellCmd
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let appleScriptSource = "do shell script \"\(asEscaped)\" with administrator privileges"
-
-        let osa = Process()
-        osa.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        osa.arguments = ["-e", appleScriptSource]
-        let errPipe = Pipe()
-        osa.standardError = errPipe
-
-        try osa.run()
-        osa.waitUntilExit()
-
-        guard osa.terminationStatus == 0 else {
-            let errMsg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "Authorization canceled"
-            throw BlockDeviceError.ioFailure("Administrator authorization failed: \(errMsg.trimmingCharacters(in: .whitespacesAndNewlines))")
-        }
-
-        // Wait up to 4 seconds for the socket file to be ready
+        // Wait up to 4 seconds for the socket file to be ready and accepting connections
         let deadline = Date().addingTimeInterval(4.0)
+        var lastConnectError: Error?
         while Date() < deadline {
             if access(sockPath, F_OK) == 0 || FileManager.default.fileExists(atPath: sockPath) {
-                return try SocketBlockDevice(socketPath: sockPath)
+                do {
+                    return try SocketBlockDevice(socketPath: sockPath)
+                } catch {
+                    lastConnectError = error
+                }
+            }
+            if let proc = spawnedProcess, !proc.isRunning {
+                break
             }
             Thread.sleep(forTimeInterval: 0.05)
         }
+        if let lastConnectError {
+            throw lastConnectError
+        }
+
         let helperLog = (try? String(contentsOfFile: logPath, encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if helperLog.contains("Operation not permitted") || helperLog.contains("errno=1") {
-            throw BlockDeviceError.ioFailure("macOS blocked access to external disk (TCC). Grant Full Disk Access to BitLockerNTFS.app in System Settings -> Privacy & Security -> Full Disk Access.")
+            let targetLabel = usedTouchIDHelper
+                ? TouchIDHelperManager.installedHelperPath
+                : "BitLockerNTFS.app"
+            throw BlockDeviceError.ioFailure(
+                "macOS blocked access to external disk (TCC). Grant Full Disk Access to \(targetLabel) in System Settings -> Privacy & Security -> Full Disk Access."
+            )
         }
         let detail = helperLog.isEmpty ? "" : " (\(helperLog))"
         throw BlockDeviceError.ioFailure("Timed out waiting for read-only device helper socket.\(detail)")

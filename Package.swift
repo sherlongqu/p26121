@@ -46,6 +46,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("DiskArbitration"),
+                .linkedFramework("LocalAuthentication"),
                 .linkedFramework("UserNotifications")
             ]
         ),

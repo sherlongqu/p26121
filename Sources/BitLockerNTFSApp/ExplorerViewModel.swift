@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Combine
+import DiskArbitration
 import Shared
 import BitLockerCore
 import NTFSCore
@@ -59,6 +60,19 @@ public final class ActiveVolumeSession: @unchecked Sendable {
         if let sock = rawDevice as? SocketBlockDevice {
             sock.shutdown()
         }
+        if let fileDev = rawDevice as? FileHandleBlockDevice {
+            fileDev.close()
+        }
+    }
+}
+
+private let diskDisappearedCallback: DADiskDisappearedCallback = { disk, context in
+    guard let context,
+          let cName = DADiskGetBSDName(disk) else { return }
+    let bsdName = String(cString: cName)
+    let vm = Unmanaged<ExplorerViewModel>.fromOpaque(context).takeUnretainedValue()
+    Task { @MainActor in
+        vm.handleDiskDisappeared(bsdName: bsdName)
     }
 }
 
@@ -100,8 +114,31 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public var exportState = ExportProgressState()
     private var exportTask: Task<Void, Never>?
 
+    // Touch ID Helper State
+    @Published public var isTouchIDEnabled: Bool = TouchIDHelperManager.isInstalled
+
+    // System Lifecycle & DiskArbitration Observers
+    nonisolated(unsafe) private var sleepObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var terminateObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var daSession: DASession?
+
     public init() {
         refreshDrives()
+        setupLifecycleMonitoring()
+    }
+
+    deinit {
+        if let obs = sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = terminateObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let session = daSession {
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            DAUnregisterCallback(session, unsafeBitCast(diskDisappearedCallback, to: UnsafeMutableRawPointer.self), ctx)
+            DASessionSetDispatchQueue(session, nil)
+        }
     }
 
     // MARK: - Computed Properties
@@ -189,15 +226,17 @@ public final class ExplorerViewModel: ObservableObject {
         statusText = "Opening \(drive.displayName) in read-only safe mode..."
 
         Task.detached { [weak self] in
+            var openedRawDev: BlockDeviceProtocol?
             do {
                 let rawDev = try ReadOnlyDeviceOpener.openReadOnly(path: drive.devicePath)
+                openedRawDev = rawDev
                 let sector0 = try rawDev.read(at: 0, length: 512)
 
                 if BitLockerParser.isBitLockerBootSector(sector0) {
                     let blDev = try BitLockerBlockDevice(underlying: rawDev, readOnly: true)
                     let guid = blDev.metadata.volumeGUID.uuidString
 
-                    // Try Clear Key or saved Keychain credential automatically
+                    // Try Clear Key or saved local vault credential automatically
                     var unlocked = (try? blDev.unlockWithClearKeyIfPresent()) ?? false
                     if !unlocked, let savedCred = KeychainStore.shared.loadCredential(forVolumeGUID: guid) {
                         do {
@@ -253,10 +292,11 @@ public final class ExplorerViewModel: ObservableObject {
                         self?.activateSession(session, rootEntries: entries)
                     }
                 } else {
-                    if let sock = rawDev as? SocketBlockDevice { sock.shutdown() }
                     throw NTFSError.notAnNTFSVolume
                 }
             } catch {
+                if let sock = openedRawDev as? SocketBlockDevice { sock.shutdown() }
+                if let fileDev = openedRawDev as? FileHandleBlockDevice { fileDev.close() }
                 await MainActor.run {
                     self?.isBusy = false
                     self?.errorBanner = error.localizedDescription
@@ -325,6 +365,9 @@ public final class ExplorerViewModel: ObservableObject {
         if let sock = pendingRawDevice as? SocketBlockDevice {
             sock.shutdown()
         }
+        if let fileDev = pendingRawDevice as? FileHandleBlockDevice {
+            fileDev.close()
+        }
         pendingRawDevice = nil
         pendingBitLockerDevice = nil
         unlockSecretInput = ""
@@ -337,12 +380,122 @@ public final class ExplorerViewModel: ObservableObject {
         exportTask?.cancel()
         activeSession?.close()
         activeSession = nil
+        pendingBitLockerDevice?.wipeKeys()
+        if let sock = pendingRawDevice as? SocketBlockDevice {
+            sock.shutdown()
+        }
+        if let fileDev = pendingRawDevice as? FileHandleBlockDevice {
+            fileDev.close()
+        }
+        pendingRawDevice = nil
+        pendingBitLockerDevice = nil
+        unlockSecretInput = ""
+        unlockErrorText = nil
+        showUnlockSheet = false
         breadcrumbs = []
         currentEntries = []
         selectedRecordNumbers = []
         backStack = []
         forwardStack = []
         statusText = "Volume locked and in-memory keys wiped."
+    }
+
+    public func enableTouchID() {
+        guard !isBusy else { return }
+        isBusy = true
+        errorBanner = nil
+        statusText = "Installing Touch ID read-only helper..."
+
+        Task.detached { [weak self] in
+            do {
+                let bundled = try ReadOnlyDeviceOpener.resolveHelperBinary()
+                try TouchIDHelperManager.install(fromBundledHelper: bundled)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isBusy = false
+                    self.isTouchIDEnabled = TouchIDHelperManager.isInstalled
+                    self.statusText = self.isTouchIDEnabled
+                        ? "Touch ID unlock enabled."
+                        : "Touch ID helper installation did not complete."
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isBusy = false
+                    self.isTouchIDEnabled = TouchIDHelperManager.isInstalled
+                    self.errorBanner = error.localizedDescription
+                    self.statusText = "Failed to enable Touch ID."
+                }
+            }
+        }
+    }
+
+    public func disableTouchID() {
+        guard !isBusy else { return }
+        isBusy = true
+        errorBanner = nil
+        statusText = "Removing Touch ID read-only helper..."
+
+        Task.detached { [weak self] in
+            do {
+                try TouchIDHelperManager.uninstall()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isBusy = false
+                    self.isTouchIDEnabled = TouchIDHelperManager.isInstalled
+                    self.statusText = "Touch ID helper removed."
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isBusy = false
+                    self.isTouchIDEnabled = TouchIDHelperManager.isInstalled
+                    self.errorBanner = error.localizedDescription
+                    self.statusText = "Failed to remove Touch ID helper."
+                }
+            }
+        }
+    }
+
+    public func handleDiskDisappeared(bsdName: String) {
+        let activeBSD = activeSession?.drive.bsdName
+        let pendingBSD = unlockTargetDrive?.bsdName
+        let matchesActive = activeBSD.map { bsdName == $0 || $0.hasPrefix(bsdName + "s") } ?? false
+        let matchesPending = pendingBSD.map { bsdName == $0 || $0.hasPrefix(bsdName + "s") } ?? false
+        if matchesActive || matchesPending {
+            lockCurrentSession()
+            statusText = "External disk '\(bsdName)' disconnected; session closed safely."
+        }
+        refreshDrives()
+    }
+
+    private func setupLifecycleMonitoring() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.lockCurrentSession()
+            }
+        }
+
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.lockCurrentSession()
+            }
+        }
+
+        if let session = DASessionCreate(kCFAllocatorDefault) {
+            self.daSession = session
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            DARegisterDiskDisappearedCallback(session, nil, diskDisappearedCallback, ctx)
+            DASessionSetDispatchQueue(session, DispatchQueue.main)
+        }
     }
 
     public func forgetActiveKey() {

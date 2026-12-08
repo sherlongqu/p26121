@@ -120,9 +120,10 @@ public final class FileHandleBlockDevice: BlockDeviceProtocol, @unchecked Sendab
     public let sectorSize: Int
     public let totalSize: UInt64
     public let isReadOnly: Bool
+    private var isClosed = false
 
     public init(url: URL, sectorSize: Int = 512, readOnly: Bool = false) throws {
-        let flags = readOnly ? O_RDONLY : O_RDWR
+        let flags = (readOnly ? O_RDONLY : O_RDWR) | O_CLOEXEC
         let fd = Darwin.open(url.path, flags)
         guard fd >= 0 else {
             let errCode = errno
@@ -156,12 +157,24 @@ public final class FileHandleBlockDevice: BlockDeviceProtocol, @unchecked Sendab
     }
 
     deinit {
+        close()
+    }
+
+    /// Explicitly closes the underlying file descriptor so BSD media nodes are released immediately.
+    public func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed else { return }
+        isClosed = true
         try? handle.close()
     }
 
     public func read(at offset: UInt64, length: Int) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
+        guard !isClosed else {
+            throw BlockDeviceError.deviceRevoked
+        }
         guard length > 0 else { return Data() }
         guard offset <= totalSize, UInt64(length) <= totalSize - offset else {
             throw BlockDeviceError.readOutOfBounds(offset: offset, length: length, capacity: totalSize)
@@ -194,6 +207,9 @@ public final class FileHandleBlockDevice: BlockDeviceProtocol, @unchecked Sendab
     public func write(_ data: Data, at offset: UInt64) throws {
         lock.lock()
         defer { lock.unlock() }
+        guard !isClosed else {
+            throw BlockDeviceError.deviceRevoked
+        }
         guard !isReadOnly else {
             throw BlockDeviceError.readOnlyDevice
         }
@@ -207,6 +223,9 @@ public final class FileHandleBlockDevice: BlockDeviceProtocol, @unchecked Sendab
     public func sync() throws {
         lock.lock()
         defer { lock.unlock() }
+        guard !isClosed else {
+            throw BlockDeviceError.deviceRevoked
+        }
         try handle.synchronize()
     }
 }

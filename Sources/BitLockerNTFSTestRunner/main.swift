@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Shared
 import BitLockerCore
 import NTFSCore
@@ -528,6 +529,112 @@ let tests: [(String, () throws -> Void)] = [
         let expired = store.loadCredential(forVolumeGUID: guid)
         try check(expired == nil, "Credential must expire after 48 hours")
         try check(!FileManager.default.fileExists(atPath: tempVault.path), "Vault file must be deleted when empty/expired")
+    }),
+    ("testServeReadOnlySocketExitsOnDisconnectAndRejectsBadPaths", {
+        // 1. Verify FileHandleBlockDevice.close() rejects subsequent reads
+        let imgURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("test_ro_\(UUID().uuidString).img")
+        let pattern = Data("BITLOCKER_SOCKET_TEST_PAYLOAD_512".utf8)
+        var imgData = Data(count: 8192)
+        imgData.replaceSubrange(512..<(512 + pattern.count), with: pattern)
+        try imgData.write(to: imgURL)
+        defer { try? FileManager.default.removeItem(at: imgURL) }
+
+        let fileDev = try FileHandleBlockDevice(url: imgURL, readOnly: true)
+        try checkEqual(try fileDev.read(at: 512, length: pattern.count), pattern, "Read before close")
+        fileDev.close()
+        try checkThrows("Read after FileHandleBlockDevice.close()") {
+            _ = try fileDev.read(at: 512, length: 16)
+        }
+
+        // 2. If sibling blntfs binary exists, test serve-ro socket path validation & exit-on-disconnect
+        if let runnerExec = Bundle.main.executableURL {
+            let blntfsURL = runnerExec.deletingLastPathComponent().appendingPathComponent("blntfs")
+            if FileManager.default.isExecutableFile(atPath: blntfsURL.path) {
+                let badProc = Process()
+                badProc.executableURL = blntfsURL
+                badProc.arguments = ["serve-ro", imgURL.path, "--socket", "/etc/passwd"]
+                badProc.standardOutput = Pipe()
+                badProc.standardError = Pipe()
+                try badProc.run()
+                badProc.waitUntilExit()
+                try check(badProc.terminationStatus != 0, "serve-ro must reject unsafe socket paths like /etc/passwd")
+
+                let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8))
+                let tmpDir = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
+                let sockPath = URL(fileURLWithPath: tmpDir)
+                    .appendingPathComponent("blntfs_\(ProcessInfo.processInfo.processIdentifier)_\(token).sock")
+                    .path
+                defer { unlink(sockPath) }
+
+                let srvProc = Process()
+                srvProc.executableURL = blntfsURL
+                srvProc.arguments = ["serve-ro", imgURL.path, "--socket", sockPath]
+                srvProc.standardOutput = Pipe()
+                srvProc.standardError = Pipe()
+                try srvProc.run()
+                defer {
+                    if srvProc.isRunning { srvProc.terminate() }
+                }
+
+                let deadline = Date().addingTimeInterval(3.0)
+                while Date() < deadline && access(sockPath, F_OK) != 0 {
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+                try check(access(sockPath, F_OK) == 0, "serve-ro must create valid temp socket")
+
+                // Connect raw client, verify handshake + one read, then abruptly close fd without QUIT
+                let cfd = socket(AF_UNIX, SOCK_STREAM, 0)
+                try check(cfd >= 0, "Client socket creation")
+                var addr = sockaddr_un()
+                addr.sun_family = sa_family_t(AF_UNIX)
+                let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+                _ = withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                    sockPath.withCString { cstr in
+                        strncpy(UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self), cstr, maxLen - 1)
+                    }
+                }
+                let connRes = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                        Darwin.connect(cfd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+                let connErrno = errno
+                try checkEqual(connRes, 0, "Connect to serve-ro socket (sock=\(sockPath), errno=\(connErrno) \(String(cString: strerror(connErrno))))")
+
+                var hs = [UInt8](repeating: 0, count: 16)
+                let hsRead = Darwin.read(cfd, &hs, 16)
+                try checkEqual(hsRead, 16, "Handshake read")
+
+                // Request read at offset 512, length pattern.count
+                var req = Data(capacity: 16)
+                var offLE = UInt64(512).littleEndian
+                var lenLE = UInt64(pattern.count).littleEndian
+                withUnsafeBytes(of: &offLE) { req.append(contentsOf: $0) }
+                withUnsafeBytes(of: &lenLE) { req.append(contentsOf: $0) }
+                _ = req.withUnsafeBytes { Darwin.write(cfd, $0.baseAddress!, 16) }
+
+                var respLenLE: Int64 = 0
+                let hdrRead = withUnsafeMutableBytes(of: &respLenLE) { Darwin.read(cfd, $0.baseAddress!, 8) }
+                try checkEqual(hdrRead, 8, "Response header read")
+                let respLen = Int(respLenLE.littleEndian)
+                try checkEqual(respLen, pattern.count, "Response payload length")
+
+                var payloadBuf = Data(count: respLen)
+                let payRead = payloadBuf.withUnsafeMutableBytes { Darwin.read(cfd, $0.baseAddress!, respLen) }
+                try checkEqual(payRead, respLen, "Response payload read")
+                try checkEqual(payloadBuf, pattern, "Socket read payload matches disk image")
+
+                // Abruptly close client without QUIT -> serve-ro must exit within 2s and remove socket
+                Darwin.close(cfd)
+                let exitDeadline = Date().addingTimeInterval(2.0)
+                while srvProc.isRunning && Date() < exitDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                try check(!srvProc.isRunning, "serve-ro must exit promptly on client disconnect")
+                try check(access(sockPath, F_OK) != 0, "serve-ro must unlink socket on exit")
+            }
+        }
     })
 ]
 

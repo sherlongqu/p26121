@@ -163,6 +163,34 @@ private struct DriveSidebarView: View {
                         }
                     }
                 }
+
+                Divider()
+
+                if vm.isTouchIDEnabled {
+                    HStack(spacing: 6) {
+                        Label("Touch ID On", systemImage: "touchid")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                        Spacer()
+                        Button("Disable") {
+                            vm.disableTouchID()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .disabled(vm.isBusy)
+                    }
+                } else {
+                    Button {
+                        vm.enableTouchID()
+                    } label: {
+                        Label("Enable Touch ID", systemImage: "touchid")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(vm.isBusy)
+                }
             }
             .padding(10)
         }
